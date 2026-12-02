@@ -1,0 +1,11 @@
+# Cấu hình dataset Ultralytics YOLO11-OBB cho 4 lớp bài toán phân loại bưu kiện.
+
+path: ../dataset
+train: images/train
+val: images/val
+
+names:
+  0: parcel_ok
+  1: parcel_damaged
+  2: qr_code
+  3: barcode

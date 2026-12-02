@@ -1,0 +1,23 @@
+# Backend (FastAPI + AI Pipeline + ESP32 UART)
+
+# Core API & Realtime
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+pydantic>=2.9.0
+pydantic-settings>=2.5.0
+python-multipart>=0.0.12
+
+# Database
+sqlalchemy>=2.0.35
+
+# Hardware Communication (ESP32-S3 UART)
+pyserial>=3.5
+
+# Computer Vision & Barcode/QR Decoding
+opencv-contrib-python>=4.10.0
+zxing-cpp>=2.2.0
+numpy>=1.26.0
+
+# Deep Learning (YOLO11-OBB & OCR Fallback)
+ultralytics>=8.3.0
+paddleocr>=2.8.0

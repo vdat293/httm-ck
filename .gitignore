@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+
+# Database & runtime snapshots
+backend/storage/*.db
+backend/storage/snapshots/*
+!backend/storage/snapshots/.gitkeep
+
+# AI datasets & large model weights
+ai_training/dataset/images/train/*
+ai_training/dataset/images/val/*
+ai_training/dataset/labels/train/*
+ai_training/dataset/labels/val/*
+ai_training/weights/*.pt
+ai_training/weights/*.onnx
+runs/
+
+# Web & Mobile
+node_modules/
+dist/
+build/
+.next/
+.expo/
+.dart_tool/
+
+# OS & Editors
+.DS_Store
+.vscode/
+.idea/
