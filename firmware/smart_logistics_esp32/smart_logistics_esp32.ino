@@ -80,6 +80,7 @@
 #define SERVO35_MIN_US    1000  // Giới hạn an toàn cơ khí
 #define SERVO35_MAX_US    2000
 #define MAX_STEPS         30
+const size_t MAX_UART_LINE = 800;
 
 Adafruit_PWMServoDriver pwm = Adafruit_PWMServoDriver(PCA_ADDR);
 bool pwmConfigured = false;
@@ -168,10 +169,15 @@ uint16_t runningSequence[MAX_STEPS][SERVO_COUNT];
 uint8_t  runningStepCount = 0;
 uint8_t  currentStepIndex = 0;
 bool     scriptRunning    = false;
-bool     sequenceStartsBelt = true;
+enum MotionKind { MOTION_RUN, MOTION_ARM, MOTION_HOME, MOTION_SERVO };
+MotionKind motionKind = MOTION_RUN;
 bool     sortArmed        = false;
 unsigned long sortHeartbeatMs = 0;
 const unsigned long SORT_LINK_TIMEOUT_MS = 4500;
+bool hostHeartbeatEnabled = false;
+unsigned long hostHeartbeatMs = 0;
+const unsigned long HOST_LINK_TIMEOUT_MS = 4500;
+String activeRunId, lastRunId, lastRunReply;
 
 float    stepStart[SERVO_COUNT];
 float    stepDiff[SERVO_COUNT];
@@ -182,6 +188,7 @@ unsigned long stepEndMs = 0;
 
 // Buffer UART non-blocking
 String serialBuf = "";
+bool discardSerialLine = false;
 
 // ==================== 4. HÀM TIỆN ÍCH UART ====================
 inline void sendMsg(const String &msg)   { Serial.println(msg); }
@@ -294,58 +301,6 @@ uint8_t synchronizedSCurveSteps(const float diff[SERVO_COUNT]) {
   uint8_t speedSteps = (uint8_t)ceilf(requiredMs / smoothDelayMs);
   uint8_t minSteps = constrain(smoothSteps, (uint8_t)8, (uint8_t)90);
   return constrain(max(speedSteps, minSteps), (uint8_t)8, (uint8_t)90);
-}
-
-bool moveAllServosSmooth(const uint16_t targetAngles[SERVO_COUNT]) {
-  if (!pwmConfigured) {
-    errorMsg("ARM_PWM_NOT_READY");
-    return false;
-  }
-  float start[SERVO_COUNT];
-  float diff[SERVO_COUNT];
-  bool hasMotion = false;
-
-  for (uint8_t i = 0; i < SERVO_COUNT; i++) {
-    start[i] = actualAngles[i];
-    diff[i] = (float)min((uint16_t)180, targetAngles[i]) - start[i];
-    if (fabsf(diff[i]) >= 0.5f) hasMotion = true;
-  }
-  if (!hasMotion) return true;
-
-  uint8_t steps = synchronizedSCurveSteps(diff);
-  for (uint8_t step = 1; step <= steps; step++) {
-    float eased = sCurve((float)step / (float)steps);
-    for (uint8_t i = 0; i < SERVO_COUNT; i++) {
-      float pos = start[i] + diff[i] * eased;
-      if (!writeServoPosition(i, pos)) return false;
-    }
-    delay(smoothDelayMs);
-  }
-
-  return true;
-}
-
-bool moveServoSmooth(uint8_t servoNum, uint16_t targetAngle) {
-  if (servoNum >= SERVO_COUNT) return false;
-  uint16_t target[SERVO_COUNT];
-  for (uint8_t i = 0; i < SERVO_COUNT; i++) {
-    target[i] = (uint16_t)(actualAngles[i] + 0.5f);
-  }
-  target[servoNum] = min((uint16_t)180, targetAngle);
-  return moveAllServosSmooth(target);
-}
-
-bool moveToHome() {
-  if (homeDelayMs > 0) {
-    for (uint8_t i = 0; i < SERVO_COUNT; i++) {
-      if (!moveServoSmooth(i, homeAngles[i])) return false;
-      if (i < SERVO_COUNT - 1) delay(homeDelayMs);
-    }
-  } else if (!moveAllServosSmooth(homeAngles)) {
-    return false;
-  }
-  sendPosCurrent();
-  return true;
 }
 
 // ==================== 6. ĐIỀU KHIỂN BĂNG TẢI (BTS7960 + PCNT + PID) ====================
@@ -501,33 +456,43 @@ void updateBelt() {
 }
 
 // ==================== 7. THỰC THI KỊCH BẢN GẮP-THẢ (RUN) ====================
+bool parseAngle(String token, uint16_t &angle) {
+  token.trim();
+  if (token.length() == 0 || token.length() > 3) return false;
+  for (unsigned int i = 0; i < token.length(); i++) {
+    if (token[i] < '0' || token[i] > '9') return false;
+  }
+  int value = token.toInt();
+  if (value > 180) return false;
+  angle = (uint16_t)value;
+  return true;
+}
+
 bool parsePose(const String &text, uint16_t pose[SERVO_COUNT]) {
   int start = 0;
   for (uint8_t i = 0; i < SERVO_COUNT; i++) {
     int comma = text.indexOf(',', start);
     if ((i == SERVO_COUNT - 1) != (comma == -1)) return false;
-    String token = (comma == -1) ? text.substring(start) : text.substring(start, comma);
-    token.trim();
-    if (token.length() == 0 || token.length() > 3) return false;
-    for (unsigned int j = 0; j < token.length(); j++) {
-      if (token[j] < '0' || token[j] > '9') return false;
-    }
-    int angle = token.toInt();
-    if (angle > 180) return false;
-    pose[i] = (uint16_t)angle;
+    if (!parseAngle(comma == -1 ? text.substring(start) : text.substring(start, comma), pose[i])) return false;
     start = comma + 1;
   }
   return true;
 }
 
-void beginSequence(uint8_t count, bool resumeBelt) {
+unsigned long motionPause() {
+  if (motionKind == MOTION_RUN) return stepPauseMs;
+  if (motionKind == MOTION_HOME) return homeDelayMs;
+  return 0;
+}
+
+void beginSequence(uint8_t count, MotionKind kind) {
   stopBelt();
+  motionKind = kind;
   runningStepCount = count;
   currentStepIndex = 0;
   stepSlices = 0;
-  stepEndMs = millis() - stepPauseMs;
+  stepEndMs = millis() - motionPause();
   scriptRunning = true;
-  sequenceStartsBelt = resumeBelt;
   noDetectPending = false;
   sysState = STATE_RUNNING;
 }
@@ -563,8 +528,16 @@ bool parseRunCommand(const String &payload, bool calibrated = false) {
       }
     }
   }
-  beginSequence(count, true);
+  beginSequence(count, MOTION_RUN);
   return true;
+}
+
+void finishTrackedRun(const char *reason) {
+  if (activeRunId.isEmpty()) return;
+  lastRunId = activeRunId;
+  activeRunId = "";
+  lastRunReply = reason ? "ERROR:" + lastRunId + ":" + reason : "DONE:" + lastRunId;
+  sendMsg(lastRunReply);
 }
 
 void stopSystem() {
@@ -573,6 +546,7 @@ void stopSystem() {
   noDetectPending = false;
   stopBelt();
   sysState = STATE_IDLE;
+  finishTrackedRun("STOPPED");
 }
 
 void executeNextStep() {
@@ -580,25 +554,39 @@ void executeNextStep() {
   unsigned long now = millis();
 
   if (currentStepIndex == runningStepCount) {
-    if (sequenceStartsBelt && now - stepEndMs < stepPauseMs) return;
+    if (motionKind == MOTION_RUN && now - stepEndMs < motionPause()) return;
     bool automatic = sortArmed;
     scriptRunning = false;
     sysState = STATE_IDLE;
-    if (!sequenceStartsBelt) {
+    if (motionKind == MOTION_ARM) {
       sendPosCurrent("ARM:DONE:");
       return;
     }
     sendPosCurrent();
+    if (motionKind == MOTION_HOME) {
+      sendPosCurrent("HOME:DONE:");
+      sendMsg("DONE");
+      return;
+    }
+    if (motionKind == MOTION_SERVO) return;
     startBelt();
-    sendMsg(automatic ? "SORT:DONE" : "DONE");
+    if (activeRunId.isEmpty()) sendMsg(automatic ? "SORT:DONE" : "DONE");
+    else finishTrackedRun(nullptr);
     return;
   }
 
   if (stepSlices == 0) {
-    if (now - stepEndMs < stepPauseMs) return;
+    if (now - stepEndMs < motionPause()) return;
+    bool hasMotion = false;
     for (uint8_t i = 0; i < SERVO_COUNT; i++) {
       stepStart[i] = actualAngles[i];
       stepDiff[i] = (float)runningSequence[currentStepIndex][i] - stepStart[i];
+      if (fabsf(stepDiff[i]) >= 0.5f) hasMotion = true;
+    }
+    if (!hasMotion && motionKind != MOTION_RUN) {
+      currentStepIndex++;
+      stepEndMs = now;
+      return;
     }
     stepSlices = synchronizedSCurveSteps(stepDiff);
     stepSlice = 0;
@@ -673,6 +661,16 @@ void handleSerialCommand(String cmd) {
     sendMsg("PONG");
     return;
   }
+  if (cmd == "PROTO?") {
+    sendMsg("PROTO:2");
+    return;
+  }
+  if (cmd == "LINK:PING") {
+    hostHeartbeatMs = millis();
+    hostHeartbeatEnabled = true;
+    sendMsg("LINK:PONG");
+    return;
+  }
 
   if (cmd == "STOP") {
     stopSystem();
@@ -730,16 +728,46 @@ void handleSerialCommand(String cmd) {
       }
     }
     for (uint8_t i = 0; i < SERVO_COUNT; i++) runningSequence[0][i] = target[i];
-    beginSequence(1, false);
-    return;
-  }
-  if (scriptRunning && !sequenceStartsBelt) {
-    errorMsg("ARM_BUSY");
+    beginSequence(1, MOTION_ARM);
     return;
   }
 
   if (cmd == "SORT:PING") {
     if (sortArmed) sortHeartbeatMs = millis();
+    return;
+  }
+  if (cmd.startsWith("RUNID:")) {
+    const int payloadStart = 6 + 32;
+    if (cmd.length() <= payloadStart || cmd[payloadStart] != ':') {
+      errorMsg("INVALID_RUN_ID");
+      return;
+    }
+    String id = cmd.substring(6, payloadStart);
+    for (unsigned int i = 0; i < id.length(); i++) {
+      if (!isxdigit(id[i])) {
+        errorMsg("INVALID_RUN_ID");
+        return;
+      }
+    }
+    if (id == activeRunId) {
+      sendMsg("ACK:" + id);
+    } else if (id == lastRunId) {
+      if (lastRunReply.startsWith("DONE:")) sendMsg("ACK:" + id);
+      sendMsg(lastRunReply);
+    } else if (scriptRunning || sortArmed) {
+      errorMsg(id + ":RUN_BUSY");
+    } else if (parseRunCommand(cmd.substring(payloadStart + 1))) {
+      activeRunId = id;
+      hostHeartbeatMs = millis();
+      hostHeartbeatEnabled = true;
+      sendMsg("ACK:" + id);
+    } else {
+      errorMsg(id + ":RUN_REJECTED");
+    }
+    return;
+  }
+  if (scriptRunning && motionKind != MOTION_RUN) {
+    errorMsg("ARM_BUSY");
     return;
   }
   if (cmd.startsWith("SORT:ARM:")) {
@@ -789,11 +817,27 @@ void handleSerialCommand(String cmd) {
     errorMsg("SORT_BUSY");
     return;
   }
+  if (scriptRunning && cmd != "BELT:STOP" && cmd != "CONVEYOR:OFF") {
+    errorMsg("RUN_BUSY");
+    return;
+  }
 
   if (cmd == "HOME") {
-    scriptRunning = false;
-    if (moveToHome()) sendMsg("DONE");
-    else stopSystem();
+    if (scriptRunning || belt.state != BELT_STOPPED) {
+      errorMsg("ARM_BUSY");
+      return;
+    }
+    if (!pwmConfigured) {
+      errorMsg("ARM_PWM_NOT_READY");
+      return;
+    }
+    uint8_t count = homeDelayMs ? SERVO_COUNT : 1;
+    for (uint8_t i = 0; i < count; i++) {
+      for (uint8_t j = 0; j < SERVO_COUNT; j++) {
+        runningSequence[i][j] = count == 1 || j <= i ? homeAngles[j] : currentAngles[j];
+      }
+    }
+    beginSequence(count, MOTION_HOME);
     return;
   }
 
@@ -844,13 +888,21 @@ void handleSerialCommand(String cmd) {
   }
 
   if (cmd.startsWith("SERVO:")) {
+    if (scriptRunning || belt.state != BELT_STOPPED) {
+      errorMsg("ARM_BUSY");
+      return;
+    }
+    if (!pwmConfigured) {
+      errorMsg("ARM_PWM_NOT_READY");
+      return;
+    }
     int c1 = cmd.indexOf(':', 6);
-    if (c1 > 6) {
-      int sid = cmd.substring(6, c1).toInt();
-      int angle = cmd.substring(c1 + 1).toInt();
-      if (sid >= 0 && sid < SERVO_COUNT && angle >= 0 && angle <= 180) {
-        if (moveServoSmooth((uint8_t)sid, (uint16_t)angle)) sendPosCurrent();
-        else stopSystem();
+    if (c1 == 7 && cmd[6] >= '0' && cmd[6] < '0' + SERVO_COUNT) {
+      uint16_t angle;
+      if (parseAngle(cmd.substring(c1 + 1), angle)) {
+        for (uint8_t i = 0; i < SERVO_COUNT; i++) runningSequence[0][i] = currentAngles[i];
+        runningSequence[0][cmd[6] - '0'] = angle;
+        beginSequence(1, MOTION_SERVO);
         return;
       }
     }
@@ -893,7 +945,8 @@ void handleSerialCommand(String cmd) {
   }
 
   if (cmd == "BELT:STOP" || cmd == "CONVEYOR:OFF") {
-    stopBelt();
+    if (scriptRunning && motionKind == MOTION_RUN) stopSystem();
+    else stopBelt();
     sendMsg(beltStatusString());
     return;
   }
@@ -1009,8 +1062,8 @@ void handleSerialCommand(String cmd) {
 
 // ==================== 10. SETUP & LOOP ====================
 void setup() {
-  Serial.begin(115200);
   Serial.setRxBufferSize(1024);
+  Serial.begin(115200);
   delay(300);
 
   pwmBusReady = Wire.begin(SDA_PIN, SCL_PIN, 100000UL);
@@ -1051,14 +1104,15 @@ void loop() {
   while (Serial.available() && (millis() - readStart) < 50) {
     char c = (char)Serial.read();
     if (c == '\n') {
-      String cmd = serialBuf;
+      if (!discardSerialLine) handleSerialCommand(serialBuf);
       serialBuf = "";
-      handleSerialCommand(cmd);
-    } else if (c != '\r') {
+      discardSerialLine = false;
+    } else if (c != '\r' && !discardSerialLine) {
       serialBuf += c;
-      if (serialBuf.length() > 600) {
+      if (serialBuf.length() > MAX_UART_LINE) {
         errorMsg("CMD_TOO_LONG");
         serialBuf = "";
+        discardSerialLine = true;
       }
     }
   }
@@ -1066,6 +1120,11 @@ void loop() {
   if (sortArmed && millis() - sortHeartbeatMs >= SORT_LINK_TIMEOUT_MS) {
     stopSystem();
     errorMsg("SORT_LINK_LOST");
+  }
+  if (hostHeartbeatEnabled && millis() - hostHeartbeatMs >= HOST_LINK_TIMEOUT_MS) {
+    hostHeartbeatEnabled = false;
+    stopSystem();
+    errorMsg("LINK_LOST");
   }
   executeNextStep();
   checkSensor();

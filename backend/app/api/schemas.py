@@ -53,3 +53,4 @@ class SortResultOut(BaseModel):
     parcel: ParcelOut
     robot_dispatched: bool
     robot_reply: str | None = None
+    robot_command_id: str | None = None

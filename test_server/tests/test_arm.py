@@ -1,3 +1,4 @@
+import asyncio
 from unittest.mock import AsyncMock
 
 import pytest
@@ -87,3 +88,29 @@ def test_gripper_and_xyz_use_confirmed_serial_pose_and_keep_belt_stopped(monkeyp
     serial.belt_state = "RUNNING"
     assert client.post("/api/arm/joint", json={"joint": 3, "delta": 2}).status_code == 409
     assert client.post("/api/arm/gripper", json={"action": "open"}).status_code == 409
+
+
+def test_console_waits_for_home_completion_before_releasing_belt(monkeypatch):
+    serial = server.SerialManager()
+    serial.connected = True
+    serial.protocol = 2
+    serial.belt_state = "STOPPED"
+    handle = object()
+    serial._transport.handle = handle
+    commands = []
+
+    def send(command):
+        commands.append(command)
+        if command == "HOME":
+            serial._deliver_line(handle, "POS_CURRENT:35,77,100,78,90,90")
+            assert not serial.taught_pose.done()
+            asyncio.get_running_loop().call_soon(
+                serial._deliver_line, handle, "HOME:DONE:77,77,100,78,90,90",
+            )
+        return True
+
+    monkeypatch.setattr(serial, "send", send)
+    monkeypatch.setattr(server, "serial_mgr", serial)
+    response = TestClient(server.app).post("/api/system/start")
+    assert response.status_code == 200 and response.json()["ok"]
+    assert commands == ["HOME", "RELEASE_OBJECT"]

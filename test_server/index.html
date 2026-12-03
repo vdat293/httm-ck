@@ -1,483 +1,593 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="vi">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ESP32-S3 &amp; Dual USB Camera Test Console</title>
-  <style>
-    :root {
-      --bg: #0f172a;
-      --panel: #1e293b;
-      --border: #334155;
-      --text: #f1f5f9;
-      --muted: #94a3b8;
-      --green: #16a34a;
-      --green-hover: #15803d;
-      --red: #dc2626;
-      --red-hover: #b91c1c;
-      --blue: #2563eb;
-      --amber: #d97706;
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: var(--bg);
-      color: var(--text);
-      padding: 16px;
-    }
-    .header {
-      display: flex;
-      flex-wrap: wrap;
-      justify-content: space-between;
-      align-items: center;
-      gap: 12px;
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 12px 16px;
-      margin-bottom: 14px;
-    }
-    .title h1 { margin: 0; font-size: 18px; }
-    .title small { color: var(--muted); }
-    .badge {
-      display: inline-block;
-      padding: 3px 10px;
-      border-radius: 999px;
-      font-size: 12px;
-      font-weight: 600;
-      background: #334155;
-    }
-    .badge.ok { background: #14532d; color: #86efac; }
-    .badge.err { background: #7f1d1d; color: #fca5a5; }
-    .controls-bar {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 12px;
-      margin-bottom: 14px;
-    }
-    .btn-mega {
-      border: none;
-      border-radius: 10px;
-      padding: 16px 20px;
-      font-size: 17px;
-      font-weight: 700;
-      color: white;
-      cursor: pointer;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 10px;
-      transition: transform 0.08s, filter 0.15s;
-    }
-    .btn-mega:active { transform: scale(0.98); }
-    .btn-start { background: var(--green); box-shadow: 0 4px 14px rgba(22,163,74,0.35); }
-    .btn-start:hover { background: var(--green-hover); }
-    .btn-estop { background: var(--red); box-shadow: 0 4px 14px rgba(220,38,38,0.45); }
-    .btn-estop:hover { background: var(--red-hover); }
-    .grid-2 {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 14px;
-      margin-bottom: 14px;
-    }
-    @media (max-width: 960px) {
-      .grid-2, .controls-bar { grid-template-columns: 1fr; }
-    }
-    .card {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 12px;
-    }
-    .card-head {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      margin-bottom: 10px;
-      gap: 8px;
-      flex-wrap: wrap;
-    }
-    .card-head h2 { margin: 0; font-size: 15px; }
-    .cam-preview {
-      position: relative;
-      aspect-ratio: 4 / 3;
-      overflow: hidden;
-      background: #020617;
-      border-radius: 8px;
-      border: 1px solid var(--border);
-    }
-    .cam-img, .scan-overlay { position: absolute; inset: 0; width: 100%; height: 100%; }
-    .cam-img { object-fit: contain; }
-    .scan-overlay { pointer-events: none; }
-    .scan-panel { margin-top: 10px; }
-    .scan-status { margin: 0; color: var(--muted); font-size: 13px; }
-    .scan-status.success { color: #86efac; font-weight: 600; }
-    .scan-results { list-style: none; margin: 0; padding: 0; }
-    .scan-results li {
-      margin-top: 8px;
-      padding: 8px 10px;
-      background: #0f172a;
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      font-size: 13px;
-    }
-    .scan-results code { display: block; margin-top: 4px; white-space: pre-wrap; overflow-wrap: anywhere; }
-    .shipment-details { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 8px 0; }
-    .shipment-details dt { color: var(--muted); }
-    .shipment-details dd { margin: 0; overflow-wrap: anywhere; }
-    .scan-results summary { color: var(--muted); cursor: pointer; }
-    .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-    button.sm, select, input {
-      background: #0f172a;
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 6px 10px;
-      font-size: 13px;
-    }
-    button.sm { cursor: pointer; font-weight: 600; }
-    button.sm:hover { border-color: #64748b; }
-    button.primary { background: var(--blue); border-color: var(--blue); }
-    button.warn { background: var(--amber); border-color: var(--amber); }
-    button.danger { background: var(--red); border-color: var(--red); }
-    .log-box {
-      height: 290px;
-      overflow-y: auto;
-      background: #020617;
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 8px 10px;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 12.5px;
-      line-height: 1.45;
-    }
-    .log-line { white-space: pre-wrap; word-break: break-word; }
-    .dir-TX { color: #38bdf8; }
-    .dir-RX { color: #4ade80; }
-    .dir-ERR { color: #f87171; }
-    .dir-SYS { color: #fbbf24; }
-    .servo-grid {
-      display: grid;
-      grid-template-columns: repeat(2, 1fr);
-      gap: 10px;
-    }
-    .servo-item {
-      background: #0f172a;
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 8px 10px;
-    }
-    .servo-item label {
-      display: flex;
-      justify-content: space-between;
-      font-size: 12px;
-      margin-bottom: 4px;
-      color: var(--muted);
-    }
-    .servo-item input[type="range"] { width: 100%; padding: 0; }
-    .pick-status { margin: 0 0 10px; font-size: 14px; }
-    .pick-config { margin-top: 12px; }
-    .pick-config summary { cursor: pointer; color: var(--text); }
-    .pick-config p { font-size: 13px; color: var(--muted); line-height: 1.5; }
-    .pick-config .row { margin: 10px 0; }
-    .pick-config input[type="number"] { width: 8ch; }
-    .pick-frame { position: relative; max-width: 640px; }
-    .pick-frame img { display: block; width: 100%; border-radius: 8px; }
-    .pick-frame canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
-    .pick-frame[data-marking="true"] canvas { cursor: crosshair; }
-    #pickNotice:empty { display: none; }
-    #pickNotice.error { color: #fca5a5; }
-    button:disabled { opacity: .55; cursor: default; }
-    .arm-controls { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 18px; }
-    .arm-controls h3 { font-size: 14px; margin: 0 0 8px; }
-    .arm-joint-row { display: grid; grid-template-columns: 5.1em 3.5em 5em 3.5em; gap: 6px; align-items: center; margin: 6px 0; }
-    .arm-joint-row output { text-align: center; color: var(--muted); font-variant-numeric: tabular-nums; }
-    .arm-jog-row { display: grid; grid-template-columns: 2.5ch 5em minmax(6em, 1fr) 5em; gap: 6px; align-items: center; max-width: 350px; margin: 6px 0; }
-    .arm-jog-row input, .arm-calibration input { width: 100%; min-width: 0; }
-    .arm-size-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
-    .arm-calibration label { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
-    .arm-table { overflow-x: auto; margin: 10px 0; }
-    .arm-table table { width: 100%; border-collapse: collapse; font-size: 12px; }
-    .arm-table th, .arm-table td { padding: 4px; text-align: left; white-space: nowrap; }
-    .arm-table input { min-width: 5em; }
-    #armNotice { margin: 8px 0 0; }
-    #armNotice.error { color: #fca5a5; }
-    #sampleNotice.error { color: #fca5a5; }
-    #sampleNotice { margin: 8px 0; }
-    .sample-list { padding: 0; list-style: none; }
-    .sample-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 6px 0; }
-    .sample-list a { color: #93c5fd; font-size: 13px; }
-    .sample-list img { width: 56px; height: 38px; border-radius: 4px; object-fit: cover; }
-    @media (max-width: 650px) { .arm-controls { grid-template-columns: 1fr; } }
-  </style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kiểm thử phân loại bưu kiện</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0b1220; --card: #131e30; --panel: #0e1828; --border: #34435a;
+    --text: #f0f5ff; --muted: #b5c5da; --cyan: #7ddbf4; --green: #5ee9ad;
+    --amber: #ffd270; --red: #ffa4a7; --scroll-offset: 100px;
+    font: 16px/1.5 system-ui, sans-serif;
+    color: var(--text); background: var(--bg);
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; }
+  h1, h2, h3, h4, p, figure { margin: 0; }
+  h1 { font-size: clamp(1rem, 2vw, 1.32rem); line-height: 1.25; }
+  h2 { font-size: clamp(1.25rem, 2.4vw, 1.65rem); line-height: 1.25; }
+  h3 { font-size: 1.08rem; }
+  h4 { font-size: 1rem; }
+  small, figcaption, .muted, .scan-status { color: var(--muted); }
+  a { color: var(--cyan); }
+  :focus-visible { outline: 3px solid var(--amber); outline-offset: 3px; }
+  button, input, select { font: inherit; min-width: 0; }
+  button, input:not([type=range]):not([type=checkbox]), select {
+    color: var(--text); background: #1c2a40; border: 1px solid #4b607b; border-radius: 8px; padding: .45rem .7rem;
+  }
+  button { cursor: pointer; font-weight: 630; min-height: 40px; }
+  button:hover:not(:disabled), summary:hover { border-color: var(--cyan); }
+  button:disabled { opacity: .52; cursor: not-allowed; }
+  button.primary { background: #17617b; border-color: #4094ad; }
+  button.danger { background: #562632; border-color: #b95863; }
+  button.btn-estop { background: #a82740; border-color: #ff8d9b; white-space: nowrap; }
+  input[type=range], input[type=checkbox] { accent-color: var(--cyan); }
+  .skip { position: fixed; z-index: 12; top: .5rem; left: .5rem; background: var(--bg); padding: .6rem; transform: translateY(-160%); }
+  .skip:focus { transform: none; }
+  .site-head { position: sticky; z-index: 10; top: 0; background: #101a2a; border-bottom: 1px solid var(--border); }
+  .head-content, .layout { width: min(100% - 2rem, 75rem); margin-inline: auto; }
+  .head-content { padding-block: .65rem; }
+  .head-title { display: flex; align-items: center; gap: .55rem; }
+  .head-title svg { width: 1.7rem; flex: none; color: var(--cyan); }
+  .head-content > p:not(:empty) { margin-top: .25rem; color: var(--amber); overflow-wrap: anywhere; }
+  .layout { padding-block: 1.25rem 3rem; display: grid; gap: 1.15rem; }
+  .row, .card-head { display: flex; flex-wrap: wrap; align-items: center; gap: .65rem; }
+  .card-head { justify-content: space-between; }
+  .card, .panel { border: 1px solid var(--border); border-radius: 13px; padding: clamp(.82rem, 2vw, 1.45rem); min-width: 0; }
+  .card { background: var(--card); }
+  .panel, details.pick-config { background: var(--panel); }
+  .test-section, #main, #armXYZ, #armCalibration, #pickFrame { scroll-margin-top: var(--scroll-offset); }
+  .stack, .test-section { display: grid; gap: .85rem; }
+  .overview { background: linear-gradient(135deg, #17314a, var(--card) 65%); }
+  .overview p { max-width: 72ch; }
+  .flow, .readiness, .test-nav, .steps-grid { display: grid; gap: .65rem; padding: 0; margin: 0; list-style: none; }
+  .flow { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .flow > li { position: relative; background: #0c1728b8; border: 1px solid var(--border); border-radius: 10px; padding: .8rem; }
+  .flow > li:not(:last-child)::after { content: "›"; position: absolute; right: -.58rem; top: 1rem; font-size: 1.4rem; color: var(--cyan); z-index: 1; }
+  .flow svg { display: block; width: 2.1rem; height: 2.1rem; color: var(--cyan); margin-bottom: .45rem; }
+  .flow p { font-size: .88rem; color: var(--muted); margin-top: .35rem; }
+  .readiness { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+  .readiness li { background: var(--panel); border: 1px solid var(--border); border-radius: 9px; padding: .6rem .7rem; }
+  .readiness small, .readiness strong { display: block; }
+  .readiness strong { font-size: .92rem; }
+  .test-nav { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  .test-nav a { display: flex; gap: .48rem; align-items: center; border: 1px solid var(--border); border-radius: 8px; padding: .55rem .65rem; text-decoration: none; background: var(--panel); color: var(--text); font-size: .88rem; line-height: 1.2; }
+  .test-nav a:hover { border-color: var(--cyan); }
+  .step-num { display: inline-grid; place-items: center; background: #204258; color: #abecff; border-radius: 7px; min-width: 1.65em; height: 1.65em; font-weight: 720; }
+  .step-title { display: flex; align-items: center; gap: .6rem; }
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .85rem; min-width: 0; align-items: start; }
+  .steps-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .steps-grid > li { display: grid; align-content: start; gap: .4rem; padding: .7rem; border: 1px solid var(--border); border-radius: 9px; background: var(--panel); }
+  .steps-grid p { font-size: .91rem; color: var(--muted); }
+  .steps-grid button { justify-self: start; }
+  .steps-grid [aria-current=step] { border-color: var(--cyan); }
+  .steps-grid [data-state=done] { border-color: #3f9175; }
+  .badge { display: inline-block; width: fit-content; border: 1px solid #52637a; border-radius: 100px; background: #263349; color: var(--text); padding: .16em .63em; font-size: .84rem; font-weight: 700; }
+  .ok, .success { color: var(--green); }
+  .warn { color: var(--amber); }
+  .err, .error { color: var(--red); }
+  .badge.ok, .zone-NAM { background: #153d34; color: #a0f5c8; border-color: #48896d; }
+  .badge.warn, .zone-TRUNG { background: #493919; color: #ffe19c; border-color: #987039; }
+  .badge.err, .zone-ERROR { background: #542838; color: #ffbfc3; border-color: #a86371; }
+  .zone-BAC { background: #203d6f; color: #c1deff; border-color: #547faf; }
+  .callout { background: #12283a; border-left: 3px solid var(--cyan); border-radius: 6px; padding: .6rem .8rem; }
+  .callout.warn { background: #30291e; border-left-color: var(--amber); }
+  .scan-status:empty { display: none; }
+  .cam-preview, .pick-frame { position: relative; overflow: hidden; background: #080e17; border-radius: 8px; }
+  .cam-preview { aspect-ratio: 4 / 3; }
+  .cam-img, .scan-overlay, .pick-frame canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .cam-img { object-fit: contain; }
+  .scan-overlay, .pick-frame canvas { pointer-events: none; }
+  .pick-frame { max-width: 55rem; width: 100%; }
+  .pick-frame img { display: block; width: 100%; height: auto; }
+  .pick-frame[data-marking=true] canvas { pointer-events: auto; cursor: crosshair; }
+  .scan-results, .sample-list { margin: 0; list-style: none; padding: 0; display: grid; gap: .65rem; }
+  .scan-results > li, .sample-list > li { padding: .65rem; border: 1px solid var(--border); border-radius: 8px; overflow-wrap: anywhere; }
+  .scan-results details { margin-top: .4rem; }
+  .scan-results code { display: block; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--muted); }
+  .shipment-details, .metrics { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .28rem .75rem; margin: .45rem 0 0; }
+  dt { color: var(--muted); }
+  dd { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
+  details.pick-config { min-width: 0; border: 1px solid var(--border); border-radius: 9px; padding: .7rem; }
+  details.pick-config[open] > summary { margin-bottom: .65rem; }
+  summary { cursor: pointer; font-weight: 660; min-height: 30px; }
+  .graphic { background: #0a1424; color: var(--cyan); border: 1px solid var(--border); border-radius: 9px; min-width: 0; padding: .45rem; }
+  .graphic svg { display: block; width: 100%; height: auto; max-height: 315px; }
+  .graphic svg text { fill: var(--text); font: 600 14px system-ui, sans-serif; }
+  .graphic svg .muted-label { fill: var(--muted); font-size: 12px; }
+  .graphic figcaption { font-size: .85rem; padding-inline: .4rem; }
+  .legend { display: flex; flex-wrap: wrap; gap: .35rem 1rem; padding: 0; margin: 0; list-style: none; color: var(--muted); font-size: .88rem; }
+  .legend li { display: inline-flex; align-items: center; gap: .45em; }
+  .swatch { display: inline-grid; place-items: center; width: 1.1em; height: .8em; color: var(--green); border: 2px solid currentColor; border-radius: 2px; }
+  .swatch.blue { color: #54c9ff; }
+  .swatch.yellow { color: #ffd45c; border: 0; font-weight: 900; font-size: 1.2em; height: auto; }
+  .swatch.edge { color: #ffd45c; border-style: dashed; }
+  .swatch.dot { border-radius: 100%; width: .75em; height: .75em; }
+  .swatch.missing { color: var(--amber); }
+  .table-wrap { max-width: 100%; overflow: auto; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: .48rem .5rem; border-bottom: 1px solid var(--border); }
+  th { color: #d8e9fa; }
+  td input, td select { width: 100%; min-width: 5rem; }
+  .measure { width: 6.4rem; }
+  .ir-lamp { display: inline-block; width: .85rem; height: .85rem; border-radius: 50%; background: #8393aa; border: 2px solid #c5d1e2; }
+  .ir-lamp[data-state=blocked] { background: var(--amber); border-color: #ffe5a8; box-shadow: 0 0 13px #ffd2707f; }
+  .ir-lamp[data-state=clear] { background: var(--green); border-color: #9cf5cd; }
+  .arm-joint-row, .arm-jog-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto; align-items: center; gap: .45rem; padding: .37rem 0; border-bottom: 1px solid var(--border); }
+  .arm-joint-row output { min-width: 3.6ch; text-align: center; }
+  .arm-joint-row button, .arm-jog-row button { min-width: 40px; }
+  .arm-joint-row.active { background: #173c50; }
+  .joint-name { display: grid; gap: .13rem; }
+  meter { width: min(100%, 9rem); height: .5rem; }
+  .robot-joint circle { fill: #132b3d; stroke: #7ddbf4; stroke-width: 2.5; }
+  .robot-joint.active circle { fill: #7f541b; stroke: var(--amber); stroke-width: 4; }
+  .robot-joint.active text { fill: var(--amber); }
+  .arm-size-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: .65rem; }
+  .arm-size-fields label { display: grid; gap: .26rem; align-content: space-between; }
+  .arm-size-fields small { display: block; font-size: .75rem; overflow-wrap: anywhere; }
+  .arm-jog-row { grid-template-columns: minmax(1.5rem, .2fr) auto minmax(4rem, 1fr) auto; max-width: 27rem; }
+  .grip-values { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .4rem; margin: 0; }
+  .grip-values div { border: 1px solid var(--border); border-radius: 8px; padding: .4rem; text-align: center; background: #1b2b40; }
+  .grip-values dd { color: var(--cyan); }
+  .sample-list > li { display: grid; grid-template-columns: minmax(58px, 106px) minmax(0, 1fr) auto; align-items: center; gap: .7rem; }
+  .sample-list img { width: 100%; aspect-ratio: 4 / 3; object-fit: cover; border-radius: 5px; display: block; }
+  .sample-list p { font-size: .9rem; margin-block: .25rem; }
+  .log-box { height: 15rem; overflow: auto; background: #080f1b; border: 1px solid var(--border); border-radius: 8px; padding: .65rem; font: .84rem/1.55 ui-monospace, monospace; overflow-wrap: anywhere; }
+  .dir-TX { color: #7ddbf4; } .dir-RX { color: #86e1ad; } .dir-SYS { color: #c9b7ff; } .dir-ERR { color: var(--red); }
+  .command-input { flex: 1 1 12rem; }
+  @media (max-width: 870px) {
+    .test-nav { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .readiness { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .flow { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .flow > li:nth-child(2)::after { display: none; }
+  }
+  @media (max-width: 610px) {
+    .head-content, .layout { width: calc(100% - 1rem); }
+    .head-content > .card-head { gap: .4rem; }
+    .head-content .row { gap: .35rem; }
+    .head-content select { max-width: 8rem; }
+    .readiness { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .test-nav { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .grid-2, .steps-grid { grid-template-columns: minmax(0, 1fr); }
+  }
+</style>
 </head>
 <body>
-  <div class="header">
-    <div class="title">
-      <h1>ESP32-S3 &amp; Dual USB Camera Test Server <span class="badge">TEMP TEST</span></h1>
-      <small>Thư mục <code>test_server/</code> — AVFoundation 420v chạy song song 2 cam USB</small>
-    </div>
-    <div class="row">
-      <span id="connBadge" class="badge err">ESP32: Chưa kết nối</span>
-      <span id="beltBadge" class="badge">Băng tải: UNKNOWN</span>
-      <span id="irBadge" class="badge">IR 1: Chờ phản hồi UART</span>
-      <button data-pick-manual id="modeBtn" class="sm warn" onclick="toggleCamMode()">Chế độ Cam: Chung Hub USB</button>
-      <select id="portSelect"></select>
-      <button data-pick-manual class="sm primary" onclick="connectPort()">Kết nối</button>
-      <button class="sm" onclick="sendCmd('PING')">PING</button>
-    </div>
-  </div>
-
-  <!-- Nút BẬT & DỪNG KHẨN CẤP băng chuyền + cánh tay -->
-  <div class="controls-bar">
-    <button data-pick-manual data-camera-trial class="btn-mega btn-start" disabled>
-      ▶ CHẠY THỬ BĂNG CHUYỀN · DỪNG KHI VẬT VÀO TRỌN KHUNG
-    </button>
-    <button class="btn-mega btn-estop" onclick="systemEstop()">
-      🛑 DỪNG KHẨN CẤP (E-STOP)
-    </button>
-  </div>
-
-  <!-- 2 USB Cameras -->
-  <div class="grid-2">
-    <div class="card">
-      <div class="card-head">
-        <h2>Camera 1 <span id="cam0Fps" class="badge">-- FPS</span></h2>
-        <select data-pick-manual id="cam0Select" onchange="selectCam(0, this.value)" style="max-width:260px"></select>
-      </div>
-      <div class="cam-preview">
-        <img id="cam0Img" class="cam-img" src="/api/cam/0/stream" alt="Camera 1" />
-        <canvas id="cam0ScanOverlay" class="scan-overlay" aria-hidden="true"></canvas>
-        <canvas id="cam0ObjectOverlay" class="scan-overlay" aria-hidden="true"></canvas>
-      </div>
-      <div class="scan-panel" aria-label="Kết quả đọc mã Camera 1">
-        <p id="cam0ScanStatus" class="scan-status">Đang chờ khung hình để đọc QR hoặc mã vạch.</p>
-        <p id="cam0ObjectStatus" class="scan-status">Đang tìm vật thể trên băng chuyền.</p>
-        <ul id="cam0ScanResults" class="scan-results" aria-live="polite"></ul>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="card-head">
-        <h2>Camera 2 <span id="cam1Fps" class="badge">-- FPS</span></h2>
-        <select data-pick-manual id="cam1Select" onchange="selectCam(1, this.value)" style="max-width:260px"></select>
-      </div>
-      <div class="cam-preview">
-        <img id="cam1Img" class="cam-img" src="/api/cam/1/stream" alt="Camera 2" />
-        <canvas id="cam1ScanOverlay" class="scan-overlay" aria-hidden="true"></canvas>
-      </div>
-      <div class="scan-panel" aria-label="Kết quả đọc mã Camera 2">
-        <p id="cam1ScanStatus" class="scan-status">Đang chờ khung hình để đọc QR hoặc mã vạch.</p>
-        <ul id="cam1ScanResults" class="scan-results" aria-live="polite"></ul>
-      </div>
-    </div>
-  </div>
-
-  <section class="card" style="margin-bottom:14px" aria-labelledby="sampleHeading">
+<a class="skip" href="#main">Đến nội dung kiểm thử</a>
+<header class="site-head">
+  <div class="head-content">
     <div class="card-head">
-      <h2 id="sampleHeading">Dạy gắp bằng điểm mẫu</h2>
+      <div class="head-title">
+        <svg viewBox="0 0 32 32" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><path d="m16 3 12 6v14l-12 6-12-6V9zM4 9l12 6 12-6M16 15v14M10 6l12 6v5"/></svg>
+        <h1>Kiểm thử phân loại bưu kiện</h1>
+      </div>
       <div class="row">
-        <button id="samplePreview" class="sm" disabled>Xem trước nội suy</button>
-        <button id="sampleRun" class="sm primary" disabled>Gắp theo điểm mẫu</button>
+        <span id="connBadge" class="badge err">ESP32 chưa kết nối</span>
+        <select id="portSelect" aria-label="Cổng serial ESP32"><option value="">Chưa có cổng</option></select>
+        <button id="connectButton" class="primary" onclick="connectPort()" disabled>Kết nối</button>
+        <button class="btn-estop" onclick="systemEstop()">Dừng khẩn cấp <span aria-hidden="true">·</span> E-STOP</button>
       </div>
     </div>
-    <p class="scan-status">Dừng băng chuyền. Chụp vật trước khi đưa kẹp vào ảnh. Căn kẹp bằng các thanh servo, rồi lưu điểm ngay tại vị trí gắp, trước khi nâng vật.</p>
-    <div class="row" style="margin-top:10px">
-      <a class="scan-status" href="#armTeaching">Căn kẹp bằng từng khớp ↓</a>
-      <button id="sampleCapture" class="sm" disabled>Chụp vật trước khi gắp</button>
-      <button id="sampleAbove" class="sm" disabled>Lưu tư thế phía trên</button>
-      <button id="sampleSave" class="sm primary" disabled>Lưu điểm gắp + ảnh</button>
+    <p id="hardwareNotice" role="status"></p>
+  </div>
+</header>
+<main class="layout" id="main">
+  <section class="card overview stack" aria-labelledby="overviewHeading">
+    <h2 id="overviewHeading">Một bưu kiện đi qua hệ thống như thế nào?</h2>
+    <ol class="flow" role="list">
+      <li>
+        <svg viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="4" y="10" width="28" height="20" rx="4"/><circle cx="18" cy="20" r="5"/><path d="M11 10l3-5h8l3 5m1 5h3"/></svg>
+        <h3>Đọc mã vận đơn</h3>
+        <p>Camera 1 đọc QR hoặc mã vạch để chọn khay BAC, TRUNG, NAM hoặc ERROR.</p>
+      </li>
+      <li>
+        <svg viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M13 5H5v8m18-8h8v8M5 23v8h8m18-8v8h-8M18 11v14m-7-7h14"/><rect x="10" y="10" width="16" height="16" rx="2" opacity=".5"/></svg>
+        <h3>Tìm tâm bưu kiện</h3>
+        <p>Trừ ảnh nền để lấy khung bao và tâm (u, v) theo px. Bốn mốc trên ảnh cho phép đổi sang (X, Y) mm.</p>
+      </li>
+      <li>
+        <svg viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="19" width="30" height="10" rx="5"/><path d="M7 15h13V5H7zm18-7h7m-4-4 4 4-4 4M8 24h2m7 0h2m7 0h2"/></svg>
+        <h3>Phát hiện và dừng</h3>
+        <p>IR 1 báo khi vật đi qua. Dừng băng chuyền trước khi điều khiển tay hoặc dạy điểm gắp.</p>
+      </li>
+      <li>
+        <svg viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 31h17M8 30l2-11 8-13 12 7-2 7m-7-6 9-1m-7 7h9v5l-3 3m-6-8v5l3 3"/><circle cx="10" cy="19" r="3"/><circle cx="18" cy="6" r="3"/></svg>
+        <h3>Đưa tay đến điểm gắp</h3>
+        <p>Thử 6 khớp và kẹp. <a href="#sampleTest">Dạy điểm mẫu</a> là cách dễ làm. <a href="#armCalibration">Hiệu chuẩn XYZ</a> dành cho điều khiển theo mm.</p>
+      </li>
+    </ol>
+  </section>
+  <section class="stack" aria-labelledby="readyHeading">
+    <h2 id="readyHeading">Kiểm tra sẵn sàng</h2>
+    <ul class="readiness" role="list">
+      <li><small>ESP32 UART</small><strong id="readyUart">Chờ trạng thái</strong></li>
+      <li><small>Camera 1</small><strong id="readyCamera">Chờ trạng thái</strong></li>
+      <li><small>An toàn băng chuyền</small><strong id="readyBelt">Chờ xác nhận dừng</strong></li>
+      <li><small>Định vị · 4 mốc mm</small><strong id="readyPick">Đang tải</strong></li>
+      <li><small>Điểm mẫu nội suy</small><strong id="readySamples">Đang tải</strong></li>
+    </ul>
+  </section>
+  <nav class="test-nav" aria-label="Sáu bước kiểm thử">
+    <a href="#cameraTest"><span class="step-num">1</span> Camera và đọc mã</a>
+    <a href="#visionTest"><span class="step-num">2</span> Tách nền và định vị</a>
+    <a href="#beltTest"><span class="step-num">3</span> Băng chuyền và IR</a>
+    <a href="#armTeaching"><span class="step-num">4</span> Cánh tay và kẹp</a>
+    <a href="#sampleTest"><span class="step-num">5</span> Dạy điểm mẫu</a>
+    <a href="#uartTest"><span class="step-num">6</span> Nhật ký UART</a>
+  </nav>
+
+  <section class="card test-section" id="cameraTest" aria-labelledby="cameraHeading">
+    <div class="card-head">
+      <h2 class="step-title" id="cameraHeading"><span class="step-num">1</span> Camera và đọc mã vận đơn</h2>
+      <button id="modeBtn" onclick="toggleCamMode()" aria-describedby="modeHelp" aria-pressed="false">Chế độ camera</button>
     </div>
-    <p id="sampleNotice" class="scan-status" aria-live="polite"></p>
-    <div id="sampleFrame" class="pick-frame" hidden>
-      <img id="sampleImage" alt="Ảnh Camera 1 dùng để dạy hoặc nội suy điểm gắp" />
-      <canvas id="sampleCanvas" aria-hidden="true"></canvas>
+    <p class="muted" id="modeHelp"><strong>Song song</strong> đọc cả hai luồng đồng thời. Nếu mất hình hoặc FPS giảm, chuyển sang <strong>Giảm tải USB / Luân phiên</strong> để hai camera chia sẻ kết nối tốt hơn.</p>
+    <div class="grid-2">
+      <article class="panel stack">
+        <div class="card-head">
+          <h3>Camera 1 · Chính trên băng chuyền</h3>
+          <span id="cam0Fps" class="badge">Chờ hình</span>
+        </div>
+        <p class="muted">Nguồn ảnh để đọc mã, định vị vật ở Bước 2 và dạy điểm mẫu ở Bước 5.</p>
+        <label class="row">Nguồn hình <select id="cam0Select" onchange="selectCam(0, this.value)"><option value="">Đang tải</option></select></label>
+        <div class="cam-preview">
+          <img id="cam0Img" class="cam-img" src="/api/cam/0/stream" alt="Luồng hình Camera 1">
+          <canvas id="cam0ScanOverlay" class="scan-overlay" aria-hidden="true"></canvas>
+        </div>
+        <p id="cam0ScanStatus" class="scan-status">Đang chờ khung hình để đọc mã.</p>
+        <ul id="cam0ScanResults" class="scan-results" aria-live="polite"></ul>
+      </article>
+      <article class="panel stack">
+        <div class="card-head">
+          <h3>Camera 2 · Phụ / góc quan sát</h3>
+          <span id="cam1Fps" class="badge">Chờ hình</span>
+        </div>
+        <p class="muted">Quan sát thêm một góc và đối chiếu kết quả đọc mã.</p>
+        <label class="row">Nguồn hình <select id="cam1Select" onchange="selectCam(1, this.value)"><option value="">Đang tải</option></select></label>
+        <div class="cam-preview">
+          <img id="cam1Img" class="cam-img" src="/api/cam/1/stream" alt="Luồng hình Camera 2">
+          <canvas id="cam1ScanOverlay" class="scan-overlay" aria-hidden="true"></canvas>
+        </div>
+        <p id="cam1ScanStatus" class="scan-status">Đang chờ khung hình để đọc mã.</p>
+        <ul id="cam1ScanResults" class="scan-results" aria-live="polite"></ul>
+      </article>
     </div>
-    <details id="sampleRecords" class="pick-config">
-      <summary id="sampleCount">Điểm đã lưu</summary>
-      <ul id="sampleList" class="sample-list"></ul>
-    </details>
-    <details class="pick-config">
-      <summary>Tư thế trung chuyển và thả khay</summary>
-      <p>Để chạy tự động, lưu cả tư thế phía trên ở mỗi điểm mẫu và dạy các tư thế còn thiếu bên dưới. Để kẹp mở tại tư thế trung chuyển.</p>
-      <div class="row">
-        <select id="sampleRoute" aria-label="Tư thế trung chuyển và thả khay"></select>
-        <button id="sampleRouteSave" class="sm" disabled>Lưu tư thế hiện tại</button>
-        <span id="sampleRouteCount" class="scan-status"></span>
-      </div>
-    </details>
   </section>
 
-  <section class="card" id="armTeaching" style="margin-bottom:14px" aria-labelledby="armHeading">
-    <div class="card-head">
-      <h2 id="armHeading">Căn vị trí cánh tay</h2>
-      <button class="sm" id="armRead" disabled>Đọc góc hiện tại</button>
-    </div>
-    <div class="arm-controls">
-      <div>
-        <h3>Nhích từng khớp</h3>
-        <p class="scan-status" id="armJointStatus">Đang kiểm tra kết nối ESP32.</p>
-        <div id="armJointJog"></div>
-        <div class="row">
-          <label for="armJointStep">Bước góc</label>
-          <select id="armJointStep"><option selected>2</option><option>5</option><option>10</option></select>
-          <span class="scan-status">độ</span>
-        </div>
+  <section class="card test-section" id="visionTest" aria-labelledby="pickHeading">
+    <h2 class="step-title" id="pickHeading"><span class="step-num">2</span> Tách nền và định vị vật</h2>
+    <p class="callout">Ảnh băng chuyền trống là ảnh nền. Khi có vật, hệ thống so sánh ảnh mới với ảnh nền để tìm vùng thay đổi, từ đó vẽ khung bao và tính tâm vật.</p>
+    <ol class="steps-grid" role="list">
+      <li><strong>1. Chụp nền trống</strong><p>Dừng băng chuyền và đưa bưu kiện, tay kẹp ra khỏi ảnh Camera 1.</p><button id="pickBackground" disabled aria-describedby="pickGate">Chụp nền trống</button></li>
+      <li><strong>2. Đặt một vật vào ảnh</strong><p>Đặt vật nằm trọn trong vùng quan sát, giữ nguyên camera và ánh sáng.</p></li>
+      <li><strong>3. Kiểm tra kết quả</strong><p>Bấm thử định vị, xem tâm vật rồi thử lại khi vật chạm mép.</p><button id="pickPreview" class="primary" disabled aria-describedby="pickGate">Thử định vị</button></li>
+    </ol>
+    <p id="pickGate" class="scan-status" role="status"></p>
+    <div class="grid-2">
+      <div class="panel">
+        <h3>Kết quả định vị</h3>
+        <dl class="metrics" aria-live="polite">
+          <dt>Trạng thái</dt><dd id="pickResultStatus">Chưa thử định vị</dd>
+          <dt>Ảnh (u, v)</dt><dd id="pickResultPixels">—</dd>
+          <dt>Thực (X, Y)</dt><dd id="pickResultMm">—</dd>
+          <dt>Khay phân loại</dt><dd><span id="pickResultZone">—</span></dd>
+        </dl>
       </div>
-      <div>
-        <h3>Kẹp</h3>
-        <p id="armGripStatus" class="scan-status">Chờ đọc góc kẹp.</p>
-        <div class="row" style="margin:8px 0">
-          <button class="sm primary" data-grip="open" disabled>Mở kẹp</button>
-          <button class="sm primary" data-grip="close" disabled>Đóng kẹp</button>
-        </div>
-        <details class="pick-config">
-          <summary>Dạy độ mở và đóng</summary>
-          <p>Chỉnh kẹp từng 3° rồi lưu góc vừa thấy trên tay.</p>
+      <div class="panel stack">
+        <h3>Ký hiệu trên ảnh</h3>
+        <ul class="legend">
+          <li><span class="swatch" aria-hidden="true"></span> Khung xanh lá · Vật hợp lệ</li>
+          <li><span class="swatch yellow" aria-hidden="true">+</span> Dấu cộng vàng · Tâm (u, v)</li>
+          <li><span class="swatch blue" aria-hidden="true"></span> Khung xanh dương · Mốc 1 → 2 → 3 → 4</li>
+          <li><span class="swatch edge" aria-hidden="true"></span> Khung vàng nét đứt · Vật chạm mép</li>
+        </ul>
+      </div>
+    </div>
+    <details class="pick-config" id="pickConfig">
+      <summary>Hiệu chuẩn 4 mốc để đổi px → mm</summary>
+      <div class="grid-2">
+        <figure class="graphic">
+          <svg viewBox="0 0 390 230" role="img" aria-labelledby="marksTitle">
+            <title id="marksTitle">Thứ tự chọn mốc từ gốc sang cộng X, góc đối diện rồi cộng Y</title>
+            <defs><marker id="pickArrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#7ddbf4"/></marker></defs>
+            <path d="M104 172H289V61H104Z" fill="#153f60" stroke="#54c9ff" stroke-width="3"/>
+            <path d="M104 172V23" fill="none" stroke="#7ddbf4" stroke-width="2" marker-end="url(#pickArrow)"/>
+            <path d="M104 172H363" stroke="#7ddbf4" stroke-width="2" marker-end="url(#pickArrow)"/>
+            <g fill="#54c9ff"><circle cx="104" cy="172" r="6"/><circle cx="289" cy="172" r="6"/><circle cx="289" cy="61" r="6"/><circle cx="104" cy="61" r="6"/></g>
+            <text x="50" y="193">1 · Gốc (0, 0)</text><text x="235" y="193">2 · +X (X, 0)</text>
+            <text x="219" y="48">3 · Đối diện (X, Y)</text><text x="32" y="48">4 · +Y (0, Y)</text>
+            <text x="337" y="157">+X</text><text x="76" y="25">+Y</text>
+            <text x="154" y="217">Rộng X (mm)</text><text x="22" y="122" class="muted-label">Sâu Y (mm)</text>
+          </svg>
+          <figcaption>Đo trên mặt phẳng cần định vị rồi chọn đúng bốn góc của hình chữ nhật theo thứ tự.</figcaption>
+        </figure>
+        <div class="stack">
           <div class="row">
-            <button class="sm" data-grip="step" data-delta="-3" disabled>−3°</button>
-            <button class="sm" data-grip="step" data-delta="3" disabled>+3°</button>
-            <button class="sm" data-grip="save_open" disabled>Lưu góc mở</button>
-            <button class="sm" data-grip="save_closed" disabled>Lưu góc đóng</button>
+            <button id="pickMark" disabled aria-describedby="pickMarkStatus">Chọn 4 mốc trên ảnh</button>
+            <button id="pickCancelMark" hidden>Hủy chọn mốc</button>
           </div>
-        </details>
-      </div>
-    </div>
-    <p id="armNotice" class="scan-status" aria-live="polite"></p>
-    <details class="pick-config" id="armXYZ">
-      <summary>Điều khiển XYZ (mm)</summary>
-      <p class="scan-status" id="armXYZStatus">Đang kiểm tra kết nối ESP32.</p>
-      <div id="armAxes"></div>
-      <div class="row">
-        <label for="armStep">Bước XYZ</label>
-        <select id="armStep"><option>2</option><option selected>5</option><option>10</option><option>20</option></select>
-        <span class="scan-status">mm</span>
-        <button class="sm primary" id="armMove" disabled>Di chuyển tới XYZ</button>
+          <p id="pickMarkStatus" class="scan-status" role="status"></p>
+          <div class="row">
+            <label>Rộng X <input class="measure" id="pickWidth" type="number" min="0" step="any"> mm</label>
+            <label>Sâu Y <input class="measure" id="pickDepth" type="number" min="0" step="any"> mm</label>
+          </div>
+          <label><input id="pickLight" type="checkbox" aria-describedby="pickLightHelp"> Lấy tâm mặt nắp sáng</label>
+          <p id="pickLightHelp" class="muted">Khi bưu kiện cao và camera nhìn nghiêng, tùy chọn này lấy tâm của mặt nắp sáng phía trên, giúp giảm lệch do phần thân xuất hiện trong ảnh.</p>
+          <div class="row"><button id="pickSave" class="primary" disabled aria-describedby="pickSaveStatus">Lưu hiệu chuẩn</button><span id="pickSaveStatus" class="muted"></span></div>
+        </div>
       </div>
     </details>
-    <details class="pick-config arm-calibration" id="armCalibration">
-      <summary>Hiệu chuẩn tay một lần để dùng XYZ</summary>
-      <p>Gốc X/Y ở tâm trục đế, Z = 0 trên mặt bàn. X hướng về mốc bạn chọn làm 0° của đế, Y quay 90° ngược chiều kim đồng hồ khi nhìn từ trên, Z hướng lên.</p>
-      <form id="armGeometry">
-        <div class="arm-size-fields" id="armSizes"></div>
-        <p>Ở tư thế hiện tại, đọc góc ESP32 rồi nhập góc vật lý đã đo và khoảng góc servo an toàn cho từng khớp. Góc vai tính từ phương ngang, góc khuỷu và cổ tay tính tương đối với khâu trước. Chọn chiều theo phản ứng của khớp khi tăng góc servo.</p>
-        <button class="sm" type="button" id="armReadReference" disabled>Lấy góc servo hiện tại làm mốc</button>
-        <div class="arm-table">
-          <table>
-            <thead><tr><th>Khớp</th><th>Servo tại mốc (°)</th><th>Góc vật lý (°)</th><th>Chiều</th><th>Min servo (°)</th><th>Max servo (°)</th></tr></thead>
-            <tbody id="armJoints"></tbody>
-          </table>
+    <p id="pickNotice" class="scan-status" role="status"></p>
+    <div id="pickFrame" class="pick-frame" hidden>
+      <img id="pickImage" alt="Ảnh Camera 1 dùng để kiểm tra vị trí">
+      <canvas id="pickCanvas" tabindex="-1" aria-label="Ảnh chọn mốc. Dùng phím mũi tên để di chuyển con trỏ, Enter để chọn, Escape để hủy." aria-describedby="pickMarkStatus"></canvas>
+    </div>
+  </section>
+
+  <section class="card test-section" id="beltTest" aria-labelledby="beltHeading">
+    <h2 class="step-title" id="beltHeading"><span class="step-num">3</span> Băng chuyền và cảm biến IR 1</h2>
+    <p class="callout warn">Phải bấm <strong>Dừng băng chuyền</strong> trước khi chỉnh cánh tay ở Bước 4 hoặc chụp điểm mẫu ở Bước 5.</p>
+    <div class="grid-2">
+      <div class="panel stack">
+        <div class="card-head"><h3>Băng chuyền</h3><span id="beltBadge" class="badge">UNKNOWN</span></div>
+        <dl class="metrics">
+          <dt>Tốc độ thực</dt><dd id="beltRpm">—</dd>
+          <dt>Tốc độ đặt qua UART</dt><dd id="beltSpeed">—</dd>
+          <dt>Hướng quay</dt><dd id="beltDirection">—</dd>
+        </dl>
+        <p class="callout warn" id="beltStall" role="status" hidden><strong>BELT_STALL</strong> · ESP32 báo kẹt băng chuyền.</p>
+      </div>
+      <div class="panel stack">
+        <div class="card-head"><h3>Cảm biến IR 1</h3><span class="row"><span id="irLamp" class="ir-lamp" aria-hidden="true"></span><span id="irBadge" class="badge">Chờ dữ liệu</span></span></div>
+        <dl class="metrics">
+          <dt>Chân GPIO</dt><dd id="irGpio">—</dd>
+          <dt>Mức tín hiệu</dt><dd id="irLevel">—</dd>
+          <dt>Sự kiện gần nhất</dt><dd id="irEvent">—</dd>
+        </dl>
+        <p class="muted">Khi băng chuyền dừng, đưa vật qua IR rồi lấy ra. Kiểm tra đèn chuyển giữa Có vật và Trống.</p>
+      </div>
+    </div>
+    <p id="beltGate" class="scan-status" role="status"></p>
+    <div class="row">
+      <button data-uart-control disabled onclick="sendCmd('SENSOR:STATUS')">Đọc trạng thái IR</button>
+      <button data-uart-control disabled onclick="runHardware('/api/belt/dir/FWD')">Chiều thuận</button>
+      <button data-uart-control disabled onclick="runHardware('/api/belt/dir/REV')">Chiều ngược</button>
+      <button class="primary" data-uart-control disabled onclick="runHardware('/api/belt/start')">Chạy băng chuyền</button>
+      <button class="danger" onclick="runHardware('/api/belt/stop')">Dừng băng chuyền</button>
+    </div>
+    <div class="row">
+      <label for="speedSlider">Đặt tốc độ</label>
+      <input id="speedSlider" type="range" min="0" max="100" value="75" oninput="document.getElementById('speedVal').value=this.value+'%'">
+      <output id="speedVal" for="speedSlider">75%</output>
+      <button data-uart-control disabled onclick="setBeltSpeed()">Áp dụng tốc độ</button>
+    </div>
+  </section>
+
+  <section class="card test-section" id="armTeaching" aria-labelledby="armHeading">
+    <h2 class="step-title" id="armHeading"><span class="step-num">4</span> Cánh tay 6 DOF và kẹp</h2>
+    <p class="callout" id="armJointStatus" role="status">Đang kiểm tra kết nối ESP32.</p>
+    <div class="row">
+      <button id="armRead" disabled>Đọc góc hiện tại</button>
+      <button id="armHome" disabled>Về HOME</button>
+    </div>
+    <div class="grid-2">
+      <figure class="graphic">
+        <svg viewBox="0 0 555 310" role="img" aria-labelledby="robotTitle">
+          <title id="robotTitle">Sơ đồ sáu khớp cánh tay và góc servo ESP32 báo về</title>
+          <path d="M121 261h104v19H121Z" fill="#223b54" stroke="#7191ac" stroke-width="2"/>
+          <path d="M174 261v-51l61-132 109 67 76 17v32" fill="none" stroke="#426581" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M174 261v-51l61-132 109 67 76 17v32" fill="none" stroke="#6193af" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M420 195v34m-16 0h32m-16-5-22 15v17l9 6m13-38 22 15v17l-9 6" fill="none" stroke="#8dbcd1" stroke-width="7" stroke-linecap="round"/>
+          <g class="robot-joint" id="robotJoint0"><circle cx="174" cy="261" r="12"/><text x="28" y="273">S0 Đế</text><text x="28" y="292" class="muted-label" id="robotAngle0">—</text></g>
+          <g class="robot-joint" id="robotJoint1"><circle cx="174" cy="210" r="12"/><text x="48" y="197">S1 Vai</text><text x="48" y="216" class="muted-label" id="robotAngle1">—</text></g>
+          <g class="robot-joint" id="robotJoint2"><circle cx="235" cy="78" r="12"/><text x="126" y="46">S2 Khuỷu</text><text x="126" y="65" class="muted-label" id="robotAngle2">—</text></g>
+          <g class="robot-joint" id="robotJoint3"><circle cx="344" cy="145" r="12"/><text x="312" y="111">S3 Cổ tay</text><text x="312" y="130" class="muted-label" id="robotAngle3">—</text></g>
+          <g class="robot-joint" id="robotJoint4"><circle cx="420" cy="186" r="12"/><text x="443" y="171">S4 Xoay kẹp</text><text x="443" y="190" class="muted-label" id="robotAngle4">—</text></g>
+          <g class="robot-joint" id="robotJoint5"><circle cx="420" cy="228" r="12"/><text x="448" y="241">S5 Kẹp</text><text x="448" y="260" class="muted-label" id="robotAngle5">—</text></g>
+        </svg>
+        <figcaption>Sơ đồ nhận diện khớp. Số độ là góc lệnh ESP32 báo về. Khớp vừa chỉnh được tô vàng.</figcaption>
+      </figure>
+      <div class="panel stack">
+        <div class="card-head">
+          <h3>Nhích từng khớp</h3>
+          <label class="row">Bước góc <select id="armJointStep"><option selected>2</option><option>5</option><option>10</option></select> °</label>
         </div>
-        <button class="sm primary" type="submit" id="armSave" disabled>Lưu hiệu chuẩn XYZ</button>
+        <div id="armJointJog"></div>
+      </div>
+    </div>
+    <div class="panel stack">
+      <h3>S5 · Kẹp</h3>
+      <dl class="grip-values">
+        <div><dt>Góc mở</dt><dd id="gripOpen">—</dd></div>
+        <div><dt>Hiện tại</dt><dd id="gripCurrent">—</dd></div>
+        <div><dt>Góc đóng</dt><dd id="gripClose">—</dd></div>
+      </dl>
+      <p id="armGripStatus" class="scan-status"></p>
+      <div class="row">
+        <button class="primary" data-grip="open" disabled aria-describedby="armGripStatus">Mở kẹp</button>
+        <button class="primary" data-grip="close" disabled aria-describedby="armGripStatus">Đóng kẹp</button>
+      </div>
+      <details class="pick-config">
+        <summary>Dạy góc mở và góc đóng</summary>
+        <ol><li>Nhích từng 3° tới độ mở mong muốn, rồi bấm <strong>Lưu góc mở</strong>.</li>
+          <li>Nhích đến khi ngàm vừa giữ được vật, rồi bấm <strong>Lưu góc đóng</strong>.</li></ol>
+        <div class="row">
+          <button data-grip="step" data-delta="-3" disabled>−3°</button><button data-grip="step" data-delta="3" disabled>+3°</button>
+          <button data-grip="save_open" disabled>Lưu góc mở</button><button data-grip="save_closed" disabled>Lưu góc đóng</button>
+        </div>
+      </details>
+    </div>
+    <p id="armNotice" class="scan-status" role="status"></p>
+    <details class="pick-config" id="armXYZ">
+      <summary>Điều khiển XYZ (mm) · Tùy chọn nâng cao</summary>
+      <div class="stack">
+        <p>Chỉ cần hiệu chuẩn XYZ nếu muốn di chuyển đầu kẹp thẳng theo trục X/Y/Z, tối đa 25 mm/lệnh và giữ nguyên góc nghiêng cổ tay. Để gắp theo ảnh Camera 1, có thể sang <a href="#sampleTest">Bước 5 · Dạy điểm mẫu</a>.</p>
+        <p id="armXYZStatus" class="scan-status" role="status"></p>
+        <div id="armAxes"></div>
+        <div class="row">
+          <label class="row">Bước XYZ <select id="armStep"><option>2</option><option selected>5</option><option>10</option><option>20</option><option>25</option></select> mm</label>
+          <button class="primary" id="armMove" disabled aria-describedby="armXYZStatus">Di chuyển tới XYZ</button>
+        </div>
+      </div>
+    </details>
+    <details class="pick-config" id="armCalibration">
+      <summary>Hiệu chuẩn động học XYZ · Tùy chọn nâng cao <span class="badge" id="armGeometryBadge">Đang tải</span></summary>
+      <form class="stack" id="armGeometry">
+        <h3>1. Đo sáu kích thước theo hình</h3>
+        <div class="grid-2">
+          <figure class="graphic">
+            <svg viewBox="0 0 530 320" role="img" aria-labelledby="rzTitle">
+              <title id="rzTitle">Hình chiếu bên R–Z. Các kích thước từ trục đế, mặt bàn và tâm các khớp. Cung góc minh họa chiều dương.</title>
+              <defs><marker id="rzArrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#7ddbf4"/></marker><marker id="rzAngle" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#ffd270"/></marker></defs>
+              <path d="M60 272H505" stroke="#7ddbf4" stroke-width="2" marker-end="url(#rzArrow)"/>
+              <path d="M106 272V24" stroke="#7ddbf4" stroke-width="2" marker-end="url(#rzArrow)"/>
+              <path d="M55 237H480" stroke="#ffd270" stroke-dasharray="6 5" opacity=".8"/>
+              <path d="M106 183H167M75 183H106M75 183V272m-5-89h10m-10 89h10M59 237v35m-5-35h10m-10 35h10M106 204h61m-61-5v10m61-10v10" fill="none" stroke="#92abc4" stroke-width="1.5"/>
+              <path d="M167 183H235M256 104l50-44M363 81l62-13" fill="none" stroke="#92abc4" stroke-dasharray="5 4" stroke-width="1.5"/>
+              <path d="M167 183l89-79 107-23 62-39" fill="none" stroke="#7ddbf4" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M209 183A42 42 0 0 0 198 155M289 75A44 44 0 0 1 299 95M414 70A53 53 0 0 0 408 53" fill="none" stroke="#ffd270" stroke-width="2" marker-end="url(#rzAngle)"/>
+              <g fill="#d2f1ff" stroke="#0d2238" stroke-width="2"><circle cx="167" cy="183" r="6"/><circle cx="256" cy="104" r="6"/><circle cx="363" cy="81" r="6"/><circle cx="425" cy="42" r="5"/></g>
+              <text x="106" y="20">+Z</text><text x="495" y="260">+R</text><text x="114" y="294">Trục đế</text><text x="363" y="295">Mặt bàn · Z = 0</text>
+              <text x="83" y="224">H</text><text x="11" y="258">Zmin</text><text x="129" y="224">d0</text>
+              <text x="195" y="130">L1</text><text x="305" y="112">L2</text><text x="371" y="48">L3</text>
+              <text x="216" y="170">θ1</text><text x="305" y="68">θ2 &lt; 0</text><text x="420" y="76">θ3</text>
+              <text x="140" y="170" class="muted-label">Vai</text><text x="222" y="96" class="muted-label">Khuỷu</text>
+              <text x="328" y="136" class="muted-label">Cổ tay</text><text x="435" y="43" class="muted-label">Tâm kẹp</text>
+            </svg>
+            <figcaption><strong>R–Z.</strong> θ1 lấy từ phương ngang +R, dương khi nâng lên. θ2 lấy từ phần kéo dài của khâu vai, 0° khi thẳng hàng. θ3 lấy từ phần kéo dài của cẳng tay. Chiều dương quay từ +R về +Z. d0 có dấu theo +R.</figcaption>
+          </figure>
+          <figure class="graphic">
+            <svg viewBox="0 0 420 320" role="img" aria-labelledby="xyTitle">
+              <title id="xyTitle">Hình chiếu từ trên. Góc đế dương quay ngược chiều kim đồng hồ từ trục X về trục Y.</title>
+              <defs><marker id="xyArrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#7ddbf4"/></marker><marker id="xyAngle" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#ffd270"/></marker></defs>
+              <circle cx="134" cy="224" r="36" fill="#223b54" stroke="#5e88a7" stroke-width="2"/>
+              <path d="M134 224H375" stroke="#7ddbf4" stroke-width="2" marker-end="url(#xyArrow)"/>
+              <path d="M134 224V39" stroke="#7ddbf4" stroke-width="2" marker-end="url(#xyArrow)"/>
+              <path d="M134 224L306 93" stroke="#7ddbf4" stroke-width="6" marker-end="url(#xyArrow)"/>
+              <path d="M215 224A81 81 0 0 0 198 175" fill="none" stroke="#ffd270" stroke-width="2.5" marker-end="url(#xyAngle)"/>
+              <circle cx="134" cy="224" r="6" fill="#f0f5ff"/>
+              <text x="90" y="276">(0, 0) · Tâm trục đế</text><text x="248" y="248">+X · Mốc đế 0°</text>
+              <text x="145" y="48">+Y · 90°</text><text x="220" y="202">θ0</text><text x="251" y="77">Hướng +R</text>
+            </svg>
+            <figcaption><strong>X–Y.</strong> Nhìn từ trên xuống, +Y lệch 90° ngược chiều kim đồng hồ so với +X. θ0 đo theo chiều đó, từ +X đến hướng +R của tay.</figcaption>
+          </figure>
+        </div>
+        <div class="arm-size-fields" id="armSizes"></div>
+        <h3>2. Đưa tay về một tư thế dễ đo</h3>
+        <p>Nhích từng khớp đến tư thế dễ nhìn đường tâm các khâu, rồi đọc góc servo tại tư thế đó.</p>
+        <div><button type="button" id="armReadReference" disabled aria-describedby="armJointStatus">Lấy góc servo hiện tại làm mốc</button></div>
+        <h3>3. Nhập góc vật lý, chiều quay và giới hạn</h3>
+        <p>Đo các góc θ0–θ3 ở cùng tư thế mốc. Nhích góc servo lên một chút. Chọn <strong>Thuận (+)</strong> nếu góc vật lý tăng theo quy ước trên hình, <strong>Ngược (−)</strong> nếu giảm.</p>
+        <div class="table-wrap" tabindex="0" role="region" aria-label="Bảng góc hiệu chuẩn các khớp">
+          <table><thead><tr><th>Khớp</th><th>Servo tại mốc (°)</th><th>Góc vật lý (°)</th><th>Chiều</th><th>Min servo (°)</th><th>Max servo (°)</th></tr></thead><tbody id="armJoints"></tbody></table>
+        </div>
+        <div class="row"><button class="primary" type="submit" id="armSave" disabled aria-describedby="armCalStatus">Lưu hiệu chuẩn XYZ</button><p id="armCalStatus" class="scan-status" role="status"></p></div>
       </form>
     </details>
   </section>
 
-  <section class="card" style="margin-bottom:14px" aria-labelledby="pickHeading">
-    <div class="card-head">
-      <h2 id="pickHeading">Định vị và gắp tự động</h2>
-      <div class="row">
-        <button id="pickPreview" class="sm">Xem thử định vị</button>
-        <button id="pickStart" class="sm primary">Bật gắp tự động</button>
+  <section class="card test-section" id="sampleTest" aria-labelledby="sampleHeading">
+    <h2 class="step-title" id="sampleHeading"><span class="step-num">5</span> Dạy điểm mẫu và nội suy tư thế gắp</h2>
+    <div class="grid-2">
+      <div class="panel stack">
+        <h3>Dạy tay gắp theo ảnh Camera 1</h3>
+        <p>Dạy ít nhất ba điểm cách nhau và không thẳng hàng để tạo vùng có diện tích. Hệ thống chia các điểm thành tam giác Delaunay. Khi tâm vật nằm trong một tam giác, tọa độ trọng tâm của vật xác định phần đóng góp của mỗi đỉnh vào góc servo dự đoán.</p>
+        <p>Mỗi điểm có hai tư thế. <strong>Phía trên vật</strong> để tiếp cận mà không quét đổ vật, rồi <strong>Điểm tiếp xúc gắp</strong> để hạ ngàm tới đúng vị trí.</p>
+      </div>
+      <figure class="graphic">
+        <svg viewBox="0 0 390 174" role="img" aria-labelledby="sampleDemoTitle">
+          <title id="sampleDemoTitle">Ba điểm mẫu không thẳng hàng bao quanh tâm vật mới</title>
+          <path d="M78 130 170 30 306 132Z" fill="#143f52" stroke="#61c8e7" stroke-width="2"/>
+          <path d="M78 130 183 97 170 30M183 97l123 35" fill="none" stroke="#ffd270" stroke-dasharray="5 5" stroke-width="2"/>
+          <g fill="#71e8db"><circle cx="78" cy="130" r="6"/><circle cx="170" cy="30" r="6"/><circle cx="306" cy="132" r="6"/></g>
+          <path d="M175 97h16m-8-8v16" stroke="#ffd270" stroke-width="3"/>
+          <text x="27" y="153">Điểm 1</text><text x="184" y="35">Điểm 2</text><text x="291" y="155">Điểm 3</text><text x="196" y="93">Vật mới</text>
+        </svg>
+        <figcaption>Vật nằm ngoài vùng đã dạy cần thêm điểm mẫu ở khu vực đó.</figcaption>
+      </figure>
+    </div>
+    <p class="callout" id="sampleGate" role="status"></p>
+    <ol class="steps-grid" id="sampleStepper" role="list" aria-label="Tiến trình dạy một điểm mẫu">
+      <li><small id="sampleStep1">Chờ</small><strong>1. Chụp vật</strong><p>Chụp nền ở <a href="#visionTest">Bước 2</a>. Đặt một vật, đưa kẹp ra khỏi ảnh rồi ghi tâm (u, v) và ảnh sạch.</p><button id="sampleCapture" disabled aria-describedby="sampleGate">Chụp vật</button></li>
+      <li><small id="sampleStep2">Chờ</small><strong>2. Ghi tư thế phía trên</strong><p>Dùng <a href="#armTeaching">Bước 4</a> đưa kẹp tới phía trên vật, chừa khoảng trống để tiếp cận.</p><button id="sampleAbove" disabled aria-describedby="sampleGate">Lưu tư thế phía trên</button></li>
+      <li><small id="sampleStep3">Chờ</small><strong>3. Hạ kẹp tới điểm gắp</strong><p>Đưa ngàm tới điểm tiếp xúc rồi lưu góc 6 servo và ảnh lúc kẹp.</p><button id="sampleSave" class="primary" disabled aria-describedby="sampleGate">Lưu điểm gắp và ảnh</button></li>
+    </ol>
+    <p id="sampleDraftStatus" class="muted" role="status">Chưa có bản nháp.</p>
+    <div class="row">
+      <button id="sampleCancel" disabled>Hủy nháp đang dạy</button>
+      <button id="samplePreview" disabled aria-describedby="samplePreviewGate">Xem trước nội suy</button>
+      <span id="samplePreviewGate" class="muted"></span>
+    </div>
+    <p id="sampleNotice" class="scan-status" role="status"></p>
+    <div id="sampleFrame" class="stack" hidden>
+      <div class="pick-frame">
+        <img id="sampleImage" alt="Ảnh Camera 1 với bản đồ các điểm mẫu" aria-describedby="sampleMapStatus">
+        <canvas id="sampleCanvas" aria-hidden="true"></canvas>
+      </div>
+      <ul class="legend">
+        <li><span class="swatch dot" aria-hidden="true"></span> Đã có tư thế phía trên</li>
+        <li><span class="swatch dot missing" aria-hidden="true"></span> Thiếu tư thế phía trên</li>
+        <li><span class="swatch blue" aria-hidden="true"></span> Biên vùng đã dạy</li>
+        <li><span class="swatch edge" aria-hidden="true"></span> Nối đỉnh nội suy với tâm vật</li>
+      </ul>
+      <p id="sampleMapStatus" class="muted"></p>
+    </div>
+    <div class="panel stack" id="samplePrediction" hidden>
+      <h3>Góc servo nội suy</h3>
+      <div class="table-wrap" tabindex="0" role="region" aria-label="Bảng góc dự đoán của sáu servo">
+        <table><thead><tr><th scope="col">Tư thế</th><th scope="col">Đế</th><th scope="col">Vai</th><th scope="col">Khuỷu</th><th scope="col">Cổ tay</th><th scope="col">Xoay kẹp</th><th scope="col">Kẹp</th></tr></thead>
+        <tbody id="sampleAngles"></tbody></table>
       </div>
     </div>
-    <p id="pickStatus" class="pick-status" aria-live="polite">Đang chờ trạng thái.</p>
-    <details class="pick-config" id="pickConfig">
-      <summary>Hiệu chuẩn Camera 1 và dạy tư thế gắp</summary>
-      <p>Dừng băng chuyền. Chụp nền trống khi đã đưa tay và vật ra khỏi khung hình.
-        Đánh dấu bốn góc vùng gắp trên cùng độ cao với tâm gắp của vật. Chọn góc gốc (0, 0),
-        tiếp theo là điểm theo trục X, góc đối diện, rồi điểm theo trục Y.</p>
-      <div class="row">
-        <button id="pickBackground" class="sm">Chụp nền trống</button>
-        <button id="pickMark" class="sm">Chụp ảnh chọn 4 góc</button>
-        <label>Rộng X <input id="pickWidth" type="number" min="1" step="any" aria-label="Chiều rộng X (mm)" /> mm</label>
-        <label>Sâu Y <input id="pickDepth" type="number" min="1" step="any" aria-label="Chiều sâu Y (mm)" /> mm</label>
-        <label><input id="pickLight" type="checkbox" /> Lấy tâm mặt nắp sáng (tùy chọn)</label>
-      </div>
-      <p>Dùng bảng XYZ hoặc thanh servo để dạy từng tư thế. Dạy điểm trung chuyển với kẹp mở.
-        Khi bật tự động, đưa tay về đúng điểm trung chuyển đã lưu.</p>
-      <div class="row">
-        <select id="pickPoseName" aria-label="Tư thế servo"></select>
-        <button id="pickTeach" class="sm">Lưu góc servo hiện tại</button>
-        <span id="pickPoseStatus" class="scan-status"></span>
-        <button id="pickSave" class="sm primary">Lưu hiệu chuẩn và tư thế</button>
-      </div>
+    <details id="sampleRecords" class="pick-config" open>
+      <summary id="sampleCount">Điểm đã lưu</summary>
+      <ul id="sampleList" class="sample-list"></ul>
     </details>
-    <p id="pickNotice" class="scan-status" aria-live="polite"></p>
-    <div id="pickFrame" class="pick-frame" hidden>
-      <img id="pickImage" alt="Ảnh tĩnh Camera 1 dùng để hiệu chuẩn và xem kết quả" />
-      <canvas id="pickCanvas" aria-label="Bốn mốc vùng gắp và tâm vật"></canvas>
-    </div>
   </section>
 
-  <!-- Logs + Quick Hardware Controls -->
-  <div class="grid-2">
-    <div class="card">
-      <div class="card-head">
-        <h2>Log ESP32-S3 (UART 115200)</h2>
-        <div class="row">
-          <button class="sm" onclick="sendCmd('SENSOR:STATUS')">Đọc trạng thái IR</button>
-          <button class="sm" onclick="clearLogs()">Xóa màn hình log</button>
-        </div>
-      </div>
-      <div id="logBox" class="log-box"></div>
-      <div class="row" style="margin-top:10px">
-        <input id="cmdInput" type="text" placeholder="Nhập lệnh UART (vd: PING, GETPOS, BELT:STATUS)..." style="flex:1"
-               onkeydown="if(event.key==='Enter') sendCustomCmd()" />
-        <button class="sm primary" onclick="sendCustomCmd()">Gửi lệnh</button>
-      </div>
+  <section class="card test-section" id="uartTest" aria-labelledby="uartHeading">
+    <div class="card-head">
+      <h2 class="step-title" id="uartHeading"><span class="step-num">6</span> Nhật ký UART · 115200 baud</h2>
+      <button onclick="clearLogs()">Xóa màn hình log</button>
     </div>
-
-    <div class="card">
-      <div class="card-head">
-        <h2>Điều khiển nhanh Băng chuyền &amp; Cánh tay</h2>
-      </div>
-      <div class="row" style="margin-bottom:10px">
-        <button class="sm primary" data-pick-manual data-camera-trial disabled>Chạy băng chuyền theo camera</button>
-        <button class="sm danger" onclick="systemEstop()">Dừng hệ thống</button>
-        <button class="sm" data-pick-manual onclick="post('/api/belt/dir/FWD')">Chiều FWD</button>
-        <button class="sm" data-pick-manual onclick="post('/api/belt/dir/REV')">Chiều REV</button>
-        <button class="sm warn" data-pick-manual onclick="post('/api/arm/home')">Cánh tay về HOME</button>
-      </div>
-      <div class="row" style="margin-bottom:12px">
-        <span style="font-size:13px;color:var(--muted)">Tốc độ băng tải:</span>
-        <input data-pick-manual id="speedSlider" type="range" min="0" max="100" value="75"
-               oninput="document.getElementById('speedVal').innerText=this.value+'%'"
-               onchange="setBeltSpeed(this.value)" style="flex:1" />
-        <span id="speedVal" style="width:40px;font-size:13px">75%</span>
-      </div>
-      <div class="servo-grid" id="servoGrid"></div>
+    <p id="uartGate" class="scan-status" role="status"></p>
+    <div class="row" aria-label="Lệnh chẩn đoán nhanh" role="group">
+      <button title="Kiểm tra phản hồi ESP32" onclick="sendCmd('PING')">PING</button>
+      <button title="Đọc góc sáu servo" onclick="sendCmd('GETPOS')">GETPOS</button>
+      <button title="Đọc trạng thái và RPM băng chuyền" onclick="sendCmd('BELT:STATUS')">BELT:STATUS</button>
+      <button title="Đọc tín hiệu IR 1" onclick="sendCmd('SENSOR:STATUS')">SENSOR:STATUS</button>
+      <button title="Kiểm tra firmware hỗ trợ XYZ" onclick="sendCmd('ARM:CAPS')">ARM:CAPS</button>
+      <button title="Hỏi phiên bản giao thức UART" onclick="sendCmd('PROTO?')">PROTO?</button>
     </div>
-  </div>
+    <ul class="legend">
+      <li class="dir-TX"><strong>TX</strong> Gửi đi</li><li class="dir-RX"><strong>RX</strong> Nhận từ ESP32</li>
+      <li class="dir-SYS"><strong>SYS</strong> Hệ thống</li><li class="dir-ERR"><strong>ERR</strong> Lỗi</li>
+    </ul>
+    <div id="logBox" class="log-box" role="region" aria-label="Nhật ký UART" tabindex="0"></div>
+    <form class="row" onsubmit="event.preventDefault(); sendCustomCmd()">
+      <input id="cmdInput" class="command-input" type="text" aria-label="Lệnh UART" placeholder="Nhập lệnh UART" autocomplete="off">
+      <button class="primary" type="submit">Gửi lệnh</button>
+    </form>
+  </section>
+</main>
+<script defer src="/pick.js"></script>
+<script defer src="/arm.js"></script>
+<script defer src="/samples.js"></script>
 
-  <script defer src="/pick.js"></script>
-  <script defer src="/arm.js"></script>
-  <script defer src="/samples.js"></script>
   <script>
-    const servoNames = [
-      "0: Base",
-      "1: Shoulder (35kg)",
-      "2: Elbow",
-      "3: Wrist",
-      "4: Tool Rotate",
-      "5: Gripper"
-    ];
-    const defaultAngles = [77, 77, 100, 78, 90, 90];
-
-    const servoGrid = document.getElementById("servoGrid");
-    servoNames.forEach((name, idx) => {
-      const div = document.createElement("div");
-      div.className = "servo-item";
-      div.innerHTML = `
-        <label><span>${name}</span><strong id="sval-${idx}">${defaultAngles[idx]}°</strong></label>
-        <input data-pick-manual id="srange-${idx}" type="range" min="0" max="180" value="${defaultAngles[idx]}"
-               oninput="document.getElementById('sval-${idx}').innerText=this.value+'°'"
-               onchange="setServo(${idx}, this.value)" />
-      `;
-      servoGrid.appendChild(div);
-    });
-
     async function post(url, body = null) {
       const opts = { method: "POST", headers: { "Content-Type": "application/json" } };
       if (body) opts.body = JSON.stringify(body);
@@ -489,14 +599,29 @@
       try {
         const result = await post("/api/system/estop");
         if (!result.ok) window.alert(result.detail || "Không gửi được lệnh dừng đến ESP32.");
+        else setText("hardwareNotice", "Đã gửi E-STOP. Kiểm tra trạng thái băng chuyền và cánh tay.");
       } catch {
         window.alert("Mất kết nối với máy chủ khi gửi lệnh dừng.");
       }
       syncCameras();
     }
-    function sendCmd(command) { post("/api/serial/command", { command }); }
-    function setBeltSpeed(val) { post("/api/belt/speed", { speed_pct: Number(val) }); }
-    function setServo(id, angle) { post("/api/arm/servo", { servo_id: id, angle: Number(angle) }); }
+
+    async function runHardware(url, body) {
+      const notice = document.getElementById("hardwareNotice");
+      try {
+        const result = await post(url, body);
+        notice.textContent = result.ok ? "" : result.detail || result.message || "Không gửi được lệnh đến ESP32.";
+        if (result.status) updateStatus(result.status);
+        else syncCameras();
+      } catch {
+        notice.textContent = "Máy chủ thử nghiệm chưa phản hồi.";
+      }
+    }
+
+    function sendCmd(command) { runHardware("/api/serial/command", { command }); }
+    function setBeltSpeed() {
+      runHardware("/api/belt/speed", { speed_pct: Number(document.getElementById("speedSlider").value) });
+    }
 
     function sendCustomCmd() {
       const inp = document.getElementById("cmdInput");
@@ -507,7 +632,7 @@
 
     function connectPort() {
       const port = document.getElementById("portSelect").value;
-      post("/api/serial/connect", { port });
+      runHardware("/api/serial/connect", { port });
     }
 
     const scans = [{}, {}];
@@ -586,46 +711,51 @@
       ctx.stroke(path);
     }
 
+    function setZoneBadge(element, value) {
+      const zone = ["BAC", "TRUNG", "NAM", "ERROR"].includes(value) ? value : null;
+      element.textContent = zone || "Chưa xác định";
+      element.className = zone ? "badge zone-" + zone : "badge";
+    }
+
     function renderCodes(slot, codes) {
-      const list = document.getElementById(`cam${slot}ScanResults`);
+      const list = document.getElementById("cam" + slot + "ScanResults");
       list.replaceChildren(...codes.map(code => {
         const item = document.createElement("li");
-        const label = document.createElement("strong");
-        const details = [code.symbology || code.type, code.zone];
+        const header = document.createElement("div");
+        header.className = "card-head";
+        const tracking = document.createElement("strong");
+        tracking.textContent = code.tracking_code ? "Mã vận đơn · " + code.tracking_code : "Chưa có mã vận đơn";
+        const zone = document.createElement("span");
+        setZoneBadge(zone, code.zone);
+        header.append(tracking, zone);
         const shipment = code.shipment || {};
+        const kind = code.type === "QR" ? "QR" : "Mã vạch";
         const fields = [
+          ["Loại mã", code.symbology && code.symbology !== kind ? kind + " · " + code.symbology : kind],
           ["Người gửi", shipment.sender_name],
           ["Shop", shipment.shop],
           ["Người nhận", shipment.recipient_name],
           ["Địa chỉ giao", shipment.address],
           ["Tỉnh/thành nhận", shipment.province],
-          ["Khối lượng", shipment.weight_g ? `${shipment.weight_g} g` : ""],
-        ].filter(([, value]) => value);
-        if (code.tracking_code && (fields.length || code.tracking_code !== code.payload)) {
-          details.push(code.tracking_code);
+          ["Khối lượng", shipment.weight_g == null ? "" : shipment.weight_g + " g"],
+        ];
+        const details = document.createElement("dl");
+        details.className = "shipment-details";
+        for (const [name, value] of fields) {
+          if (!value) continue;
+          const term = document.createElement("dt");
+          const definition = document.createElement("dd");
+          term.textContent = name;
+          definition.textContent = value;
+          details.append(term, definition);
         }
-        label.textContent = details.join(" · ");
+        const raw = document.createElement("details");
+        const summary = document.createElement("summary");
+        summary.textContent = "Xem mã thô";
         const payload = document.createElement("code");
         payload.textContent = code.payload;
-        item.append(label);
-        if (fields.length) {
-          const list = document.createElement("dl");
-          list.className = "shipment-details";
-          for (const [name, value] of fields) {
-            const term = document.createElement("dt");
-            const definition = document.createElement("dd");
-            term.textContent = name;
-            definition.textContent = value;
-            list.append(term, definition);
-          }
-          const raw = document.createElement("details");
-          const summary = document.createElement("summary");
-          summary.textContent = "Nội dung mã";
-          raw.append(summary, payload);
-          item.append(list, raw);
-        } else {
-          item.append(payload);
-        }
+        raw.append(summary, payload);
+        item.append(header, details, raw);
         return item;
       }));
     }
@@ -710,141 +840,158 @@
     }
 
     async function selectCam(slot, uid) {
-      const state = { pending: true };
+      const state = { pending: true, switching: true };
       scans[slot] = state;
       renderCodes(slot, []);
       drawScanOverlay(slot);
       setScanStatus(slot, "Đang chuyển camera…");
       try {
-        await post(`/api/cam/${slot}/select`, { uid });
+        const result = await post(`/api/cam/${slot}/select`, { uid });
+        if (!result.ok) throw new Error(result.detail || result.error);
         if (scans[slot] === state) {
           const img = document.getElementById(`cam${slot}Img`);
           img.src = `/api/cam/${slot}/stream?t=${Date.now()}`;
         }
       } catch (error) {
-        if (scans[slot] === state) setScanStatus(slot, "Lỗi khi chuyển camera.");
+        if (scans[slot] === state) setScanStatus(slot, error.message || "Lỗi khi chuyển camera.");
       } finally {
         state.pending = false;
+        state.switching = false;
+        syncCameras();
       }
     }
 
     const logBox = document.getElementById("logBox");
     function appendLog(entry) {
       const div = document.createElement("div");
-      div.className = `log-line dir-${entry.dir}`;
+      if (["TX", "RX", "SYS", "ERR"].includes(entry.dir)) div.classList.add("dir-" + entry.dir);
       div.textContent = `[${entry.ts}] [${entry.dir}] ${entry.msg}`;
       logBox.appendChild(div);
       while (logBox.children.length > 300) logBox.removeChild(logBox.firstChild);
       logBox.scrollTop = logBox.scrollHeight;
     }
 
-    function clearLogs() { logBox.innerHTML = ""; }
+    function clearLogs() { logBox.replaceChildren(); }
 
-    function updateStatus(st) {
-      if (!st) return;
-      const conn = document.getElementById("connBadge");
-      conn.textContent = st.uart_live ? `UART: ${st.port}`
-        : st.connected ? "UART: Đã mở cổng · chờ ESP32" : "UART: Mất kết nối";
-      conn.className = "badge " + (st.uart_live ? "ok" : "err");
+    const ui = id => document.getElementById(id);
 
-      const belt = document.getElementById("beltBadge");
-      belt.textContent = st.uart_live ? `Băng tải: ${st.belt_state} (${st.belt_rpm} RPM)` : "Băng tải: Chưa có dữ liệu mới";
-      if (st.uart_live && st.belt_stalled) belt.textContent += " · BELT_STALL";
-      belt.className = "badge " + (st.belt_stalled ? "err" : st.belt_state === "RUNNING" ? "ok" : "");
+    function setText(id, value, tone = "") {
+      const element = ui(id);
+      if (element.textContent !== value) element.textContent = value;
+      for (const style of ["ok", "warn", "err"]) element.classList.toggle(style, tone === style);
+    }
 
-      const ir = document.getElementById("irBadge");
+    function updateStatus(st = {}) {
+      const live = !!st.uart_live;
+      const belt = live && ["STOPPED", "RUNNING"].includes(st.belt_state) ? st.belt_state : "UNKNOWN";
+      const connected = live ? "Đã nối · " + st.port
+        : st.connected ? "Đã mở cổng · chờ ESP32" : "Chưa nối";
+      setText("connBadge", "UART · " + connected, live ? "ok" : "err");
+      setText("readyUart", connected, live ? "ok" : "err");
+      setText("readyBelt", belt === "STOPPED" ? "Đã dừng · mở khóa tay"
+        : belt === "RUNNING" ? "Đang chạy · khóa tay" : "Chờ xác nhận dừng · khóa tay", belt === "STOPPED" ? "ok" : "warn");
+      setText("beltBadge", belt, belt === "STOPPED" ? "ok" : "warn");
+      setText("beltRpm", belt === "UNKNOWN" || !Number.isFinite(st.belt_rpm) ? "—" : st.belt_rpm + " RPM");
+      setText("beltSpeed", !live || st.belt_speed_pct == null ? "Chưa có lệnh đặt %" : st.belt_speed_pct + "%");
+      setText("beltDirection", live && st.belt_direction === "FWD" ? "Thuận · FWD"
+        : live && st.belt_direction === "REV" ? "Ngược · REV" : "—");
+      ui("beltStall").hidden = !(live && st.belt_stalled);
+      setText("beltGate", live ? "" : "Kết nối ESP32 và chờ phản hồi UART để bật các lệnh chạy, đổi chiều và chỉnh tốc độ.");
+      setText("uartGate", live ? "" : "Chọn cổng serial và kết nối. Dùng PING để kiểm tra phản hồi sau khi mở cổng.");
+
       const input = st.sensor_input || {};
-      const fresh = st.uart_live && input.status === "ready" && Date.now() / 1000 - input.at < 5;
-      ir.textContent = !st.uart_live ? "IR 1: Chưa có dữ liệu mới"
-        : input.status === "unsupported" ? "IR 1: Firmware chưa hỗ trợ đọc chân"
-        : fresh ? `IR 1 GPIO ${input.gpio}: ${input.level} · ${input.active ? "Có vật" : "Trống"}`
-        : "IR 1: Chờ phản hồi SENSOR:STATUS";
-      ir.className = "badge " + (fresh && input.active ? "ok" : input.status === "unsupported" ? "err" : "");
-      ir.title = st.last_ir_event
-        ? `Sự kiện IR gần nhất: ${st.last_ir_event.blocked ? "BLOCK" : "CLEAR"}, ${new Date(st.last_ir_event.at * 1000).toLocaleTimeString("vi-VN")}`
-        : "Chưa nhận sự kiện IR kể từ khi mở cổng.";
+      const fresh = live && input.status === "ready" && Date.now() / 1000 - input.at < 5;
+      const event = live ? st.last_ir_event : null;
+      const eventFresh = event && Date.now() / 1000 - event.at < 5;
+      const known = fresh || eventFresh;
+      const blocked = fresh ? input.active : event?.blocked;
+      ui("irLamp").dataset.state = known ? (blocked ? "blocked" : "clear") : "waiting";
+      setText("irBadge", known ? (blocked ? "Có vật" : "Trống") : "Chờ dữ liệu", known ? (blocked ? "warn" : "ok") : "");
+      setText("irGpio", fresh ? String(input.gpio ?? "—") : "—");
+      setText("irLevel", fresh ? input.level : live && input.status === "unsupported" ? "Firmware chưa hỗ trợ" : "—");
+      setText("irEvent", event ? (event.blocked ? "BLOCK · Có vật" : "CLEAR · Trống") + " · " +
+        new Date(event.at * 1000).toLocaleTimeString("vi-VN") : "Chưa nhận sự kiện");
 
-      const sel = document.getElementById("portSelect");
-      const current = sel.value || st.port;
-      if (st.available_ports && st.available_ports.length > 0) {
-        const existing = Array.from(sel.options).map(o => o.value);
-        if (JSON.stringify(existing) !== JSON.stringify(st.available_ports)) {
-          sel.innerHTML = "";
-          st.available_ports.forEach(p => {
-            const opt = document.createElement("option");
-            opt.value = p;
-            opt.textContent = p;
-            if (p === current) opt.selected = true;
-            sel.appendChild(opt);
-          });
-        }
+      const select = ui("portSelect");
+      const ports = st.available_ports || [];
+      if (JSON.stringify(ports) !== select.dataset.ports) {
+        const current = select.value || st.port;
+        select.replaceChildren(...(ports.length ? ports.map(port => new Option(port, port)) : [new Option("Chưa có cổng", "")]));
+        if (ports.includes(current)) select.value = current;
+        select.dataset.ports = JSON.stringify(ports);
       }
-      if (st.servo_angles && st.servo_angles.length === 6) {
-        st.servo_angles.forEach((a, i) => {
-          const r = document.getElementById(`srange-${i}`);
-          const v = document.getElementById(`sval-${i}`);
-          if (r && document.activeElement !== r) {
-            r.value = a;
-            v.innerText = a + "°";
-          }
-        });
-      }
+      ui("connectButton").disabled = !ports.length;
+      document.querySelectorAll("[data-uart-control]").forEach(button => { button.disabled = !live; });
+      const safeSerial = { ...st, belt_state: belt };
+      window.updateArmHardware?.(safeSerial);
+      window.updateSampleHardware?.(safeSerial);
+      window.updatePickHardware?.(safeSerial);
     }
 
     let camParallelMode = false;
+    let statusPending = false;
     async function toggleCamMode() {
-      camParallelMode = !camParallelMode;
-      await post("/api/cam/mode", { parallel: camParallelMode });
-      syncCameras();
+      const button = ui("modeBtn");
+      button.disabled = true;
+      try {
+        const result = await post("/api/cam/mode", { parallel: !camParallelMode });
+        if (!result.ok) throw new Error(result.detail || "Không đổi được chế độ camera.");
+        await syncCameras();
+      } catch (error) {
+        setText("hardwareNotice", error.message);
+      } finally {
+        button.disabled = false;
+      }
     }
 
     async function syncCameras() {
+      if (statusPending) return;
+      statusPending = true;
       try {
-        const res = await fetch("/api/status");
-        const data = await res.json();
+        const response = await fetch("/api/status", { cache: "no-store" });
+        if (!response.ok) throw new Error();
+        const data = await response.json();
         updateStatus(data.serial);
-        window.updatePickStatus?.(data.pick);
-        window.updateArmHardware?.(data.serial, data.pick);
-        window.updateSampleHardware?.(data.serial, data.pick);
         camParallelMode = !!data.cam_parallel_mode;
-        const mbtn = document.getElementById("modeBtn");
-        if (mbtn) {
-          mbtn.textContent = camParallelMode ? "Chế độ Cam: Song song (2 cổng USB)" : "Chế độ Cam: Luân phiên (Chung Hub)";
-          mbtn.className = "sm " + (camParallelMode ? "primary" : "warn");
-        }
-        const list = data.available_cameras || [];
+        const button = ui("modeBtn");
+        const sharedMode = data.camera_provider === "opencv" ? "Giảm tải USB" : "Luân phiên";
+        button.textContent = "Chế độ · " + (camParallelMode ? "Song song" : sharedMode);
+        button.setAttribute("aria-pressed", String(camParallelMode));
+        const cameras = data.available_cameras || [];
         [0, 1].forEach(slot => {
           const info = data.cameras[String(slot)];
-          const badge = document.getElementById(`cam${slot}Fps`);
-          if (info && info.active) {
-            badge.textContent = `${info.fps} FPS`;
-            badge.className = "badge ok";
-          } else {
-            badge.textContent = "OFFLINE";
-            badge.className = "badge err";
+          const badge = ui("cam" + slot + "Fps");
+          const cameraStatus = info?.active ? "Online · " + info.fps + " FPS" : "Offline";
+          setText(badge.id, cameraStatus, info?.active ? "ok" : "err");
+          badge.title = info?.error || "";
+          if (slot === 0) {
+            setText("readyCamera", cameraStatus, info?.active ? "ok" : "err");
+            window.updatePickCamera?.(info);
           }
-          const sel = document.getElementById(`cam${slot}Select`);
-          if (list.length > 0 && sel.options.length !== list.length + 1) {
-            sel.innerHTML = "";
-            const offOpt = document.createElement("option");
-            offOpt.value = "";
-            offOpt.textContent = "-- Tắt (Off) --";
-            if (info && info.uid === "") offOpt.selected = true;
-            sel.appendChild(offOpt);
-            list.forEach(c => {
-              const opt = document.createElement("option");
-              opt.value = c.uid;
-              const tag = c.is_usb ? "[USB]" : "[Mac]";
-              opt.textContent = `${tag} ${c.name} (${c.uid.slice(-6)})`;
-              if (info && info.uid === c.uid) opt.selected = true;
-              sel.appendChild(opt);
-            });
-          } else if (info && sel.value !== info.uid && document.activeElement !== sel) {
-            sel.value = info.uid;
+          const select = ui("cam" + slot + "Select");
+          const signature = JSON.stringify(cameras);
+          if (select.dataset.cameras !== signature) {
+            select.replaceChildren(new Option("Tắt camera", ""), ...cameras.map(camera => {
+              const label = data.camera_provider === "opencv"
+                ? camera.name + " (" + camera.model + ")"
+                : (camera.is_usb ? "[USB] " : "[Mac] ") + camera.name + " (" + camera.uid.slice(-6) + ")";
+              return new Option(label, camera.uid);
+            }));
+            select.dataset.cameras = signature;
+            select.value = info?.uid || "";
+          } else if (!scans[slot].switching && document.activeElement !== select && select.value !== (info?.uid || "")) {
+            select.value = info?.uid || "";
           }
         });
-      } catch (e) {}
+      } catch {
+        updateStatus();
+        setText("readyCamera", "Chưa nhận trạng thái", "warn");
+        window.updatePickCamera?.(null);
+      } finally {
+        statusPending = false;
+      }
     }
+    window.syncConsoleStatus = syncCameras;
 
     function connectWS() {
       const proto = location.protocol === "https:" ? "wss" : "ws";
@@ -852,7 +999,7 @@
       ws.onmessage = (ev) => {
         const msg = JSON.parse(ev.data);
         if (msg.type === "init") {
-          logBox.innerHTML = "";
+          clearLogs();
           (msg.logs || []).forEach(appendLog);
           updateStatus(msg.status);
           const now = Date.now();
@@ -867,14 +1014,24 @@
       ws.onclose = () => setTimeout(connectWS, 1500);
     }
 
-    connectWS();
-    syncCameras();
-    [0, 1].forEach(slot => {
-      const overlay = document.getElementById(`cam${slot}ScanOverlay`);
-      new ResizeObserver(() => drawScanOverlay(slot)).observe(overlay);
+    document.addEventListener("DOMContentLoaded", () => {
+      document.querySelectorAll('a[href="#armCalibration"]').forEach(link => {
+        link.addEventListener("click", () => { ui("armCalibration").open = true; });
+      });
+      if (location.hash === "#armCalibration") ui("armCalibration").open = true;
+      connectWS();
+      syncCameras();
+      [0, 1].forEach(slot => {
+        const overlay = ui(`cam${slot}ScanOverlay`);
+        new ResizeObserver(() => drawScanOverlay(slot)).observe(overlay);
+      });
+      const header = document.querySelector(".site-head");
+      new ResizeObserver(() => {
+        document.documentElement.style.setProperty("--scroll-offset", header.offsetHeight + 12 + "px");
+      }).observe(header);
+      setInterval(syncCameras, 2000);
+      setInterval(() => [0, 1].forEach(scanCam), SCAN_INTERVAL);
     });
-    setInterval(syncCameras, 2000);
-    setInterval(() => [0, 1].forEach(scanCam), SCAN_INTERVAL);
   </script>
 </body>
 </html>

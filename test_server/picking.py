@@ -12,6 +12,7 @@ import numpy as np
 from pydantic import BaseModel, Field, model_validator
 
 from backend.app.ai.decoder import decode_image_codes
+from test_server.belt_detection import BeltVision
 
 ZONES = ("BAC", "TRUNG", "NAM", "ERROR")
 POSE_NAMES = {
@@ -71,63 +72,46 @@ class PickVision:
     def __init__(self, setup: PickSetup):
         self.setup = setup
         background = decode_jpeg(base64.b64decode(setup.background))
-        self.background_blur = cv2.GaussianBlur(background, (5, 5), 0)
-        width, height = setup.frame_size
-        self.roi = np.zeros((height, width), np.uint8)
+        self.belt = BeltVision(background, setup.points, allow_overhang=False)
         quad = np.float32(setup.points)
-        cv2.fillConvexPoly(self.roi, np.rint(quad).astype(np.int32), 255)
-        self.inner_roi = cv2.erode(self.roi, np.ones((7, 7), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=0)
         rect = np.float32([(0, 0), (setup.width_mm, 0),
                            (setup.width_mm, setup.depth_mm), (0, setup.depth_mm)])
         self.transform = cv2.getPerspectiveTransform(quad, rect)
-        self.kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-        self.min_area = max(80, cv2.contourArea(quad) * 0.005)
 
     def locate(self, image: np.ndarray | None) -> dict:
-        width, height = self.setup.frame_size
-        if image is None or image.shape[:2] != (height, width):
-            return {"status": "size_changed"}
-        # Per-channel difference also detects parcels with belt-like brightness.
-        diff = cv2.absdiff(cv2.GaussianBlur(image, (5, 5), 0), self.background_blur)
-        foreground = (diff.max(axis=2) >= 32).astype(np.uint8) * 255
-        foreground = cv2.bitwise_and(foreground, self.roi)
-        foreground = cv2.morphologyEx(foreground, cv2.MORPH_OPEN, self.kernel)
-        foreground = cv2.morphologyEx(foreground, cv2.MORPH_CLOSE, self.kernel)
-        contours = cv2.findContours(foreground, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
-        parcels = [contour for contour in contours if cv2.contourArea(contour) >= self.min_area]
-        if len(parcels) != 1:
-            return {"status": "empty" if not parcels else "multiple"}
+        found = self.belt.locate(image, include_contour=True)
+        if found["status"] == "partial":
+            found["status"] = "edge"
+        if found["status"] != "located":
+            return found
 
-        parcel = parcels[0]
-        if np.any(self.inner_roi[parcel[:, 0, 1], parcel[:, 0, 0]] == 0):
-            return {"status": "edge"}
-
+        parcel = found["parcel"]
         target = parcel
+        u, v = found["center_px"]
         if self.setup.light_top:
-            mask = np.zeros_like(self.roi)
+            mask = np.zeros_like(self.belt.mask)
             cv2.drawContours(mask, [parcel], 0, 255, cv2.FILLED)
             lightness = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)[:, :, 0]
             light = cv2.bitwise_and(cv2.inRange(lightness, 185, 255), mask)
-            light = cv2.morphologyEx(light, cv2.MORPH_CLOSE, self.kernel, iterations=2)
-            light = cv2.morphologyEx(light, cv2.MORPH_OPEN, self.kernel)
+            light = cv2.morphologyEx(light, cv2.MORPH_CLOSE, self.belt.kernel, iterations=2)
+            light = cv2.morphologyEx(light, cv2.MORPH_OPEN, self.belt.kernel)
             tops = cv2.findContours(light, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
-            cut = max(self.min_area, cv2.contourArea(parcel) * 0.18)
+            cut = max(self.belt.min_area, cv2.contourArea(parcel) * 0.18)
             tops = [top for top in tops if cv2.contourArea(top) >= cut]
             if len(tops) != 1:
                 return {"status": "no_top"}
             target = tops[0]
+            moments = cv2.moments(target)
+            u, v = moments["m10"] / moments["m00"], moments["m01"] / moments["m00"]
 
-        moments = cv2.moments(target)
-        u, v = moments["m10"] / moments["m00"], moments["m01"] / moments["m00"]
         x, y = cv2.perspectiveTransform(np.array([[[u, v]]], np.float64), self.transform)[0, 0]
         if not (0 <= x <= self.setup.width_mm and 0 <= y <= self.setup.depth_mm):
-            return {"status": "edge"}
+            return {"status": "edge", "bbox": found["bbox"]}
         return {
-            "status": "located",
+            **found,
             "center_px": [float(u), float(v)],
             "xy_mm": [float(x), float(y)],
             "outline": cv2.approxPolyDP(target, 2, True)[:, 0, :].tolist(),
-            "parcel": parcel,
         }
 
     @staticmethod

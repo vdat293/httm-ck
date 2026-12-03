@@ -24,7 +24,9 @@ VISION_ERRORS = {
     "empty": "Không thấy vật trong vùng gắp.",
     "multiple": "Thấy nhiều vật trong vùng gắp.",
     "edge": "Vật chạm mép vùng gắp.",
+    "partial": "Vật đang ở mép ảnh. Chờ thấy trọn vật.",
     "no_top": "Không xác định được một mặt nắp sáng.",
+    "scene_changed": "Ảnh đã thay đổi nhiều. Kiểm tra camera và ảnh nền trống.",
 }
 
 
@@ -230,6 +232,9 @@ class PickController:
                 last_frame_time = frame_time
                 image = await asyncio.to_thread(decode_jpeg, jpeg)
                 found = await asyncio.to_thread(vision.locate, image)
+                if found["status"] in {"size_changed", "scene_changed"}:
+                    self.stop(VISION_ERRORS[found["status"]])
+                    return
                 if found["status"] != "located":
                     problem = VISION_ERRORS[found["status"]]
                     previous = None

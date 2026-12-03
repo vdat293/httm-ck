@@ -38,6 +38,7 @@ def test_sample_saves_camera_anchor_two_photos_and_fresh_pose(monkeypatch, tmp_p
     serial.belt_state = "STOPPED"
     serial.arm_capability = "unsupported"
     serial.read_pose = AsyncMock()
+    serial.send = Mock()
     monkeypatch.setattr(server, "dual_cam", camera)
     monkeypatch.setattr(server, "serial_mgr", serial)
     monkeypatch.setattr(server, "PICK_SAMPLE_DB", tmp_path / "samples.sqlite3")
@@ -84,7 +85,9 @@ def test_sample_saves_camera_anchor_two_photos_and_fresh_pose(monkeypatch, tmp_p
     preview = client.get("/api/pick/samples/preview").json()
     assert preview["predicted"]["pose"] == [102, 93, 97, 88, 90, 110]
     assert preview["predicted"]["above_pose"] == [102, 83, 87, 88, 90, 74]
-    assert client.post("/api/pick/start?samples=true").status_code == 409
+    for route in ("/api/pick/start", "/api/pick/start?samples=true", "/api/pick/camera-trial"):
+        assert client.post(route).status_code == 404
+    serial.send.assert_not_called()
 
     serial.arm_capability = "ready"
     for name in ROUTE_NAMES:
@@ -94,11 +97,9 @@ def test_sample_saves_camera_anchor_two_photos_and_fresh_pose(monkeypatch, tmp_p
             route = [77, 77, 100 if name.endswith("down") else 85, 78, 90, 74]
         serial.read_pose.return_value = route
         assert client.post(f"/api/pick/samples/route/{name}").status_code == 200
-    start = Mock()
-    monkeypatch.setattr(server.pick_controller, "start", start)
-    assert client.post("/api/pick/start?samples=true").status_code == 200
-    vision = start.call_args.args[0]
-    assert isinstance(vision, SamplePickVision)
+    saved = client.get("/api/pick/samples").json()
+    vision = SamplePickVision("test-camera", server.belt_background("test-camera"),
+                              saved["points"], saved["routes"])
     sequence = vision.sequence(preview["target"], "BAC").split("|")
     assert len(sequence) == 10 and sequence[0] == "102,83,87,88,90,74"
     assert sequence[2] == "102,93,97,88,90,110"

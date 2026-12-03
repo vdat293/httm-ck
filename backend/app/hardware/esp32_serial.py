@@ -1,26 +1,23 @@
-"""Module giao tiếp UART với ESP32-S3 theo giao thức trong robot_teaching_web.ino.
-
-Hỗ trợ 2 chế độ:
-- Real Mode (mock_mode=False): Giao tiếp trực tiếp qua cổng Serial (115200 baud).
-- Mock Mode (mock_mode=True): Giả lập toàn bộ phản hồi ESP32 để test khi chưa cắm mạch.
-"""
+"""ESP32-S3 device state and correlated sorting commands over UART."""
 
 from __future__ import annotations
 
 import logging
 import threading
 import time
+from uuid import uuid4
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from queue import Empty, SimpleQueue
 from typing import Any
 
-try:
-    import serial
-except ImportError:  # pragma: no cover
-    serial = None  # type: ignore
+from .serial_transport import SerialTransport
 
 logger = logging.getLogger(__name__)
+ACK_TIMEOUT = 3.0
+RUN_TIMEOUT = 155.0
+LINK_TIMEOUT = 5.0
 
 
 @dataclass
@@ -37,6 +34,14 @@ class ESP32State:
     servo_angles: list[int] = field(default_factory=lambda: [77, 77, 100, 78, 90, 90])
     last_rx: str | None = None
     last_tx: str | None = None
+
+
+@dataclass
+class PendingRun:
+    command_id: str
+    on_result: Callable[[str], None]
+    deadline: float
+    acknowledged: bool = False
 
 
 class ESP32SerialClient:
@@ -56,18 +61,42 @@ class ESP32SerialClient:
             baudrate=baudrate,
         )
         self._timeout = timeout
-        self._serial: Any = None
-        self._lock = threading.Lock()
-        self._stop_event = threading.Event()
-        self._reader_thread: threading.Thread | None = None
+        self._lock = threading.RLock()
+        self._transport = SerialTransport(self._receive_line, self._link_lost)
         self._callbacks: list[Callable[[str], None]] = []
         self._logs: deque[dict[str, Any]] = deque(maxlen=100)
+        self._reset_sync()
+        self._retry_at = 0.0
+        self._pending_run: PendingRun | None = None
+        self._run_results: SimpleQueue[tuple[PendingRun, str]] = SimpleQueue()
+        self.last_run: dict[str, str] | None = None
+
+    def _reset_sync(self) -> None:
+        self._sync_needed = True
+        self._pong = False
+        self._stopped = False
+        self._pose_seen = False
+        self._link_pong = False
+        self._last_rx_at = 0.0
+        self.protocol: int | None = None
+        self.state.belt_state = "UNKNOWN"
+        self.state.belt_rpm = 0.0
+        self.state.sensor_blocked = False
+
+    @property
+    def ready(self) -> bool:
+        return self.state.connected and (
+            self.state.mock_mode
+            or (not self._sync_needed and self._pong and self._stopped and self._pose_seen
+                and (self.protocol == 1 or self._link_pong)
+                and time.monotonic() - self._last_rx_at < LINK_TIMEOUT)
+        )
 
     def add_event_callback(self, callback: Callable[[str], None]) -> None:
         self._callbacks.append(callback)
 
     def get_logs(self, limit: int = 30) -> list[dict[str, Any]]:
-        return list(self._logs)[-limit:]
+        return list(self._logs.copy())[-limit:]
 
     def _record_log(self, direction: str, message: str) -> None:
         self._logs.append(
@@ -79,63 +108,107 @@ class ESP32SerialClient:
         )
 
     def connect(self) -> bool:
-        """Mở kết nối Serial thật hoặc khởi động chế độ giả lập."""
         with self._lock:
+            if self.state.connected:
+                return True
             if self.state.mock_mode:
+                self.state.belt_state = "STOPPED"
                 self.state.connected = True
                 self._emit_rx("READY")
                 return True
 
-            if serial is None:
-                raise RuntimeError("Thư viện pyserial chưa được cài đặt.")
-
+            self._reset_sync()
+            self._retry_at = time.monotonic() + 3
             try:
-                self._serial = serial.Serial(
-                    port=self.state.port,
-                    baudrate=self.state.baudrate,
-                    timeout=self._timeout,
-                )
-                self.state.connected = True
-                self._stop_event.clear()
-                self._reader_thread = threading.Thread(
-                    target=self._read_loop, name="esp32-uart-reader", daemon=True
-                )
-                self._reader_thread.start()
-                return True
-            except Exception as exc:
-                logger.warning("Không thể mở cổng %s (%s). Chuyển sang trạng thái chưa kết nối.", self.state.port, exc)
-                self.state.connected = False
+                self._transport.open(self.state.port, self.state.baudrate, self._timeout)
+            except (OSError, RuntimeError) as exc:
+                self._record_log("ERR", str(exc))
                 return False
+            self.state.connected = True
+            self._last_rx_at = time.monotonic()
+            return True
 
     def disconnect(self) -> None:
         with self._lock:
-            self._stop_event.set()
-            if self._serial is not None:
+            if self.state.connected and not self.state.mock_mode:
                 try:
-                    self._serial.close()
-                except Exception:
+                    self._transport.write("STOP")
+                except RuntimeError:
                     pass
-                self._serial = None
+            self._transport.close()
             self.state.connected = False
+            self._reset_sync()
+        self._finish_run("ERROR:DISCONNECTED")
 
-    def _read_loop(self) -> None:
-        while not self._stop_event.is_set() and self._serial is not None:
+    def _link_lost(self, error: Exception) -> None:
+        with self._lock:
+            if self._transport.handle is not None:
+                return
+            self.state.connected = False
+            self._reset_sync()
+            self._record_log("ERR", str(error))
+        self._finish_run("ERROR:LINK_LOST")
+
+    def _receive_line(self, handle, line: str) -> None:
+        with self._lock:
+            if self._transport.handle is handle:
+                self._emit_rx(line)
+
+    def service(self) -> None:
+        """Keep the port synchronized and expire commands without replaying motion."""
+        if self.state.mock_mode:
+            return
+        now = time.monotonic()
+        with self._lock:
+            if not self.state.connected and (now < self._retry_at or not self.connect()):
+                return
+            if now - self._last_rx_at >= LINK_TIMEOUT:
+                self.disconnect()
+                return
+            run = self._pending_run
+            if run is not None and now >= run.deadline:
+                self._finish_run("ERROR:DONE_TIMEOUT" if run.acknowledged else "ERROR:ACK_TIMEOUT")
+                self._sync_needed = True
             try:
-                raw = self._serial.readline()
-                if not raw:
-                    continue
-                line = raw.decode("utf-8", errors="replace").strip()
-                if line:
-                    self._emit_rx(line)
-            except Exception as exc:
-                logger.error("Lỗi đọc UART ESP32: %s", exc)
-                time.sleep(0.2)
+                if self._sync_needed:
+                    self._pong = self._stopped = self._pose_seen = self._link_pong = False
+                    self._transport.write("STOP")
+                    self._sync_needed = False
+                self._transport.write("PING")
+                if self.protocol is None:
+                    self._transport.write("PROTO?")
+                elif self.protocol == 2:
+                    self._transport.write("LINK:PING")
+                self._transport.write("BELT:STATUS")
+                if not self._pose_seen:
+                    self._transport.write("GETPOS")
+            except RuntimeError:
+                pass  # Transport loss already clears connection state and pending work.
 
     def _emit_rx(self, line: str) -> None:
         self.state.last_rx = line
+        self._last_rx_at = time.monotonic()
         self._record_log("RX", line)
 
-        if line == "SENSOR:BLOCK":
+        if line == "READY" and not self.state.mock_mode:
+            self._reset_sync()
+            self._last_rx_at = time.monotonic()
+            self._finish_run("ERROR:ESP32_RESET")
+        elif line == "PONG":
+            self._pong = True
+        elif line == "LINK:PONG":
+            self._link_pong = True
+        elif line == "PROTO:2":
+            self.protocol = 2
+        elif line == "ERROR:UNKNOWN_CMD:PROTO?":
+            self.protocol = 1
+        elif line in {"LOG:EMERGENCY_STOP", "ERROR:LINK_LOST", "ERROR:SORT_LINK_LOST"}:
+            self.state.belt_state = "STOPPED"
+            self.state.belt_rpm = 0
+            self._finish_run("ERROR:STOPPED")
+            if line.startswith("ERROR:"):
+                self._sync_needed = True
+        elif line == "SENSOR:BLOCK":
             self.state.sensor_blocked = True
         elif line == "SORT:HELD_CAMERA":
             self.state.belt_state = "STOPPED"
@@ -148,9 +221,24 @@ class ESP32SerialClient:
             parts = line.split(":", 1)[1].split(",")
             if len(parts) == 6:
                 try:
-                    self.state.servo_angles = [int(float(v)) for v in parts]
+                    pose = [int(v) for v in parts]
+                    if all(0 <= angle <= 180 for angle in pose):
+                        self.state.servo_angles = pose
+                        self._pose_seen = True
                 except ValueError:
                     pass
+        elif self._pending_run is not None:
+            kind, _, content = line.partition(":")
+            command_id, _, reason = content.partition(":")
+            if command_id == self._pending_run.command_id:
+                if kind == "ACK" and not self._pending_run.acknowledged:
+                    self._pending_run.deadline = time.monotonic() + RUN_TIMEOUT
+                    self._pending_run.acknowledged = True
+                    self.last_run = {"id": command_id, "reply": "ACK"}
+                elif kind == "DONE" and self._pending_run.acknowledged:
+                    self._finish_run("DONE")
+                elif kind == "ERROR":
+                    self._finish_run("ERROR:" + reason)
 
         for cb in list(self._callbacks):
             try:
@@ -174,6 +262,8 @@ class ESP32SerialClient:
                     pass
             elif k == "state":
                 self.state.belt_state = v
+                if v == "STOPPED":
+                    self._stopped = True
 
     def send_command(self, command: str) -> str:
         """Gửi 1 dòng lệnh xuống ESP32 (tự thêm \\n) và trả về phản hồi trong chế độ mock."""
@@ -182,18 +272,76 @@ class ESP32SerialClient:
             raise ValueError("Lệnh UART không được rỗng.")
 
         with self._lock:
-            self.state.last_tx = cmd
-            self._record_log("TX", cmd)
-
             if self.state.mock_mode:
+                self.state.last_tx = cmd
+                self._record_log("TX", cmd)
                 return self._handle_mock_command(cmd)
 
-            if not self.state.connected or self._serial is None:
-                raise RuntimeError("ESP32 chưa kết nối. Hãy kiểm tra cổng Serial hoặc bật esp32_mock_mode.")
-
-            self._serial.write((cmd + "\n").encode("utf-8"))
-            self._serial.flush()
+            diagnostic = cmd in {"PING", "STOP", "BELT:STOP", "BELT:STATUS", "GETPOS"}
+            if not diagnostic and not self.ready:
+                raise RuntimeError("ESP32 chưa đồng bộ lại trạng thái.")
+            if self._pending_run is not None:
+                if cmd == "BELT:STOP":
+                    cmd = "STOP"
+                elif not diagnostic:
+                    raise RuntimeError("ESP32 đang thực hiện một lệnh phân loại.")
+            self._transport.write(cmd)
+            self.state.last_tx = cmd
+            self._record_log("TX", cmd)
             return "SENT"
+
+    def start_tracked_run(self, steps: str, on_result: Callable[[str], None]) -> tuple[str | None, str]:
+        with self._lock:
+            if not self.ready:
+                return None, "ERROR:NOT_READY"
+            if self._pending_run is not None:
+                return None, "ERROR:RUN_BUSY"
+            if not self.state.mock_mode and self.protocol != 2:
+                return None, "ERROR:FIRMWARE_PROTOCOL"
+            command_id = uuid4().hex
+            self._pending_run = PendingRun(command_id, on_result, time.monotonic() + ACK_TIMEOUT)
+            self.last_run = {"id": command_id, "reply": "SENT"}
+            if self.state.mock_mode:
+                self._emit_rx("ACK:" + command_id)
+                self._handle_mock_command("RUN:" + steps)
+                self._emit_rx("DONE:" + command_id)
+                return command_id, "DONE"
+            try:
+                command = f"RUNID:{command_id}:{steps}"
+                self._transport.write(command)
+                self.state.last_tx = command
+                self._record_log("TX", command)
+            except (RuntimeError, ValueError):
+                self._finish_run("ERROR:WRITE")
+                return None, "ERROR:WRITE"
+            return command_id, "SENT"
+
+    def _finish_run(self, reply: str) -> None:
+        with self._lock:
+            run, self._pending_run = self._pending_run, None
+            if run is not None:
+                self.last_run = {"id": run.command_id, "reply": reply}
+        if run is not None:
+            if self.state.mock_mode:
+                self._save_run_result(run, reply)
+            else:
+                self._run_results.put((run, reply))
+
+    def save_run_results(self) -> None:
+        """Persist replies away from the serial I/O thread."""
+        while True:
+            try:
+                run, reply = self._run_results.get_nowait()
+            except Empty:
+                return
+            self._save_run_result(run, reply)
+
+    @staticmethod
+    def _save_run_result(run: PendingRun, reply: str) -> None:
+        try:
+            run.on_result(reply)
+        except Exception:
+            logger.exception("Không thể cập nhật kết quả UART của lệnh %s.", run.command_id)
 
     def _handle_mock_command(self, cmd: str) -> str:
         """Giả lập chính xác các lệnh chính trong robot_teaching_web.ino."""
@@ -297,15 +445,15 @@ class ESP32SerialClient:
         return self.send_command("STOP")
 
     def set_belt(self, action: str, speed_pct: int | None = None, direction: str | None = None) -> str:
+        act = action.upper()
+        if act == "STOP":
+            return self.send_command("BELT:STOP")
         if direction:
             self.send_command(f"BELT:DIR:{direction.upper()}")
         if speed_pct is not None:
             self.send_command(f"BELT:SPEED:{speed_pct}")
-        act = action.upper()
         if act == "START":
             return self.send_command("BELT:START")
-        if act == "STOP":
-            return self.send_command("BELT:STOP")
         return self.send_command("BELT:STATUS")
 
     def set_servo(self, servo_id: int, angle: int) -> str:
@@ -321,6 +469,9 @@ class ESP32SerialClient:
     def status_dict(self) -> dict[str, Any]:
         return {
             "connected": self.state.connected,
+            "ready": self.ready,
+            "protocol": self.protocol,
+            "last_run": self.last_run,
             "mock_mode": self.state.mock_mode,
             "port": self.state.port,
             "baudrate": self.state.baudrate,

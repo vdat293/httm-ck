@@ -1,11 +1,4 @@
-"""Temporary Test Web Server for 2 USB Cameras + ESP32-S3 Serial Logs & Emergency Controls.
-
-Uses native macOS AVFoundation helper (`cam_capture --dual`) supporting both:
-- Shared USB 2.0 Hub mode (alternating capture, ~1.2 FPS on both USB cameras simultaneously)
-- Parallel mode (2 separate USB ports, 15-25 FPS on both USB cameras simultaneously)
-
-Delete the `test_server/` folder after final integration.
-"""
+"""Temporary test console for two cameras and the ESP32-S3."""
 
 from __future__ import annotations
 
@@ -44,10 +37,10 @@ if not __package__:
     sys.path.insert(0, str(BASE_DIR.parent))
 
 from backend.app.ai.decoder import decode_image_codes
+from backend.app.hardware.serial_transport import SerialTransport
 from test_server.arm_kinematics import ArmGeometry, ArmSetup, GripRequest, JogRequest, JointJogRequest
 from test_server.belt_detection import BeltVision
-from test_server.pick_controller import PickController
-from test_server.pick_samples import ROUTE_NAMES, SampleDraft, SampleMap, SamplePickVision, SampleStore
+from test_server.pick_samples import ROUTE_NAMES, SampleDraft, SampleMap, SampleStore
 from test_server.picking import PickSetup, PickVision, decode_jpeg
 
 PICK_SETUP_FILE = BASE_DIR / "pick_setup.json"
@@ -74,12 +67,20 @@ def pick_default_port() -> str:
     for p in ports:
         if "usbmodem" in p or "usbserial" in p:
             return p
-    return ports[0] if ports else "/dev/cu.usbmodem55650573201"
+    return ports[0] if ports else ""
 
 
-def list_av_cameras() -> list[dict[str, Any]]:
+def camera_helper_command(*args: str) -> list[str]:
+    if sys.platform == "win32":
+        return [sys.executable, str(BASE_DIR / "windows_camera.py"), *args]
+    return [str(CAM_HELPER), *args]
+
+
+def list_cameras() -> list[dict[str, Any]]:
     try:
-        raw = subprocess.check_output([str(CAM_HELPER), "--list"], timeout=5)
+        raw = subprocess.check_output(
+            camera_helper_command("--list"), stderr=subprocess.DEVNULL, timeout=15,
+        )
         cams_list = json.loads(raw.decode("utf-8"))
         cams_list.sort(key=lambda c: (0 if c.get("is_usb") else 1, c.get("uid", "")))
         return cams_list
@@ -92,10 +93,7 @@ class SerialManager:
         self.port: str = pick_default_port()
         self.baudrate: int = baudrate
         self.connected: bool = False
-        self._ser: serial.Serial | None = None
-        self._lock = threading.Lock()
-        self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
+        self._transport = SerialTransport(self._receive_line, self._link_lost)
         self.logs: deque[dict[str, Any]] = deque(maxlen=400)
         self._ws_clients: set[WebSocket] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -105,11 +103,14 @@ class SerialManager:
         self.pose_prefix = ""
         self.pose_expected: list[int] | None = None
         self.arm_capability = "waiting"
+        self.protocol = None
         self.arm_busy = False
         self.arm_stop_id = 0
         self.belt_state: str = "UNKNOWN"
         self.belt_rpm: float = 0.0
         self.belt_stalled: bool | None = None
+        self.belt_direction: str | None = None
+        self.belt_speed_pct: int | None = None
         self.sensor_blocked: bool = False
         self.sensor_input: dict[str, Any] = {"status": "waiting"}
         self.last_ir_event: dict[str, Any] | None = None
@@ -147,102 +148,93 @@ class SerialManager:
         self.disconnect()
         if port:
             self.port = port
-        with self._lock:
-            try:
-                port_handle = serial.Serial(baudrate=self.baudrate, timeout=0.5, write_timeout=0.5)
-                port_handle.port = self.port
-                port_handle.dtr = False
-                port_handle.rts = False
-                port_handle.open()
-                self._ser = port_handle
-                self.connected = True
-                self.initial_stop_pending = True
-                self._stop.clear()
-                self._thread = threading.Thread(target=self._read_loop, args=(self._ser,), daemon=True)
-                self._thread.start()
-                self._push_log("SYS", f"Connected to {self.port} @ {self.baudrate}")
-                return True, f"Connected to {self.port}"
-            except Exception as exc:
-                self.connected = False
-                self._ser = None
-                self._push_log("ERR", f"Failed to open {self.port}: {exc}")
-                return False, str(exc)
+        if not self.port:
+            return False, "Chưa tìm thấy cổng serial của ESP32."
+        try:
+            self._transport.open(self.port, self.baudrate, timeout=0.5)
+        except (OSError, RuntimeError) as exc:
+            self._push_log("ERR", f"Failed to open {self.port}: {exc}")
+            return False, str(exc)
+        self.connected = True
+        self.initial_stop_pending = True
+        self._push_log("SYS", f"Connected to {self.port} @ {self.baudrate}")
+        return True, f"Connected to {self.port}"
 
     def disconnect(self) -> None:
-        self._stop.set()
-        with self._lock:
-            if self._ser is not None:
-                try:
-                    self._ser.close()
-                except Exception:
-                    pass
-                self._ser = None
-            if self.connected:
-                self._push_log("SYS", f"Disconnected from {self.port}")
-            self.connected = False
-            self.belt_state = "UNKNOWN"
-            self.belt_rpm = 0.0
-            self.belt_stalled = None
-            self.sensor_blocked = False
-            self.sensor_input = {"status": "waiting"}
-            self.last_ir_event = None
-            self.last_uart_report = 0.0
-            self.initial_stop_pending = False
-            self.arm_capability = "waiting"
-            self.servo_pose_reported = False
-            self._previous_reports.clear()
+        if self._transport.handle is not None:
+            self.send("STOP", log=False)
+        self._transport.close()
+        if self.connected:
+            self._push_log("SYS", f"Disconnected from {self.port}")
+        self._reset_link()
+
+    def _reset_link(self) -> None:
+        self.connected = False
+        self.belt_state = "UNKNOWN"
+        self.belt_rpm = 0.0
+        self.belt_stalled = None
+        self.belt_direction = None
+        self.belt_speed_pct = None
+        self.sensor_blocked = False
+        self.sensor_input = {"status": "waiting"}
+        self.last_ir_event = None
+        self.last_uart_report = 0.0
+        self.initial_stop_pending = False
+        self.arm_capability = "waiting"
+        self.protocol = None
+        self.servo_pose_reported = False
+        self._previous_reports.clear()
+        self.interrupt_arm()
+
+    def _link_lost(self, error: Exception) -> None:
+        if self._loop and not self._loop.is_closed():
+            self._loop.call_soon_threadsafe(self._handle_link_loss, error)
+        else:
+            self._handle_link_loss(error)
+
+    def _handle_link_loss(self, error: Exception) -> None:
+        if self._transport.handle is None:
+            self._reset_link()
+            self._push_log("ERR", f"Serial link lost: {error}")
 
     def send(self, cmd: str, *, log: bool = True) -> bool:
         cmd = cmd.strip()
-        if not cmd:
+        try:
+            self._transport.write(cmd)
+        except (RuntimeError, ValueError) as exc:
+            if log:
+                self._push_log("ERR", str(exc))
             return False
-        with self._lock:
-            if not self.connected or self._ser is None:
-                self._push_log("ERR", f"Cannot send '{cmd}': ESP32 not connected")
-                return False
+        if cmd.startswith("BELT:SPEED:"):
             try:
-                self._ser.write((cmd + "\n").encode("utf-8"))
-                if log:
-                    self._push_log("TX", cmd)
-                return True
-            except Exception as exc:
-                self._push_log("ERR", f"Serial write error: {exc}")
-                return False
+                self.belt_speed_pct = max(0, min(100, int(cmd.rsplit(":", 1)[1])))
+            except ValueError:
+                self.belt_speed_pct = None
+        if log:
+            self._push_log("TX", cmd)
+        return True
 
-    def _read_loop(self, ser) -> None:
-        while not self._stop.is_set() and self._ser is ser:
-            try:
-                raw = ser.readline()
-                if not raw:
-                    continue
-                line = raw.decode("utf-8", errors="replace").strip()
-                if not line:
-                    continue
-                if self._ser is not ser:
-                    break
-                self._parse_rx(line)
-                report = line.partition(":")[0]
-                if report not in {"BELT_STATUS", "SENSOR_LEVEL"} or self._previous_reports.get(report) != line:
-                    self._push_log("RX", line)
-                if report in {"BELT_STATUS", "SENSOR_LEVEL"}:
-                    self._previous_reports[report] = line
-                if self._loop and self.on_line:
-                    self._loop.call_soon_threadsafe(self._deliver_line, ser, line)
-            except Exception as exc:
-                if not self._stop.is_set() and self._ser is ser:
-                    self._push_log("ERR", f"Serial read error: {exc}")
-                    self.connected = False
-                break
+    def _receive_line(self, handle, line: str) -> None:
+        if self._loop and not self._loop.is_closed():
+            self._loop.call_soon_threadsafe(self._deliver_line, handle, line)
 
     def _deliver_line(self, ser, line: str) -> None:
-        if self._ser is not ser:
+        if self._transport.handle is not ser:
             return
+        self._parse_rx(line)
+        report = line.partition(":")[0]
+        if report in {"BELT_STATUS", "SENSOR_LEVEL", "LINK"}:
+            if self._previous_reports.get(report) != line:
+                self._push_log("RX", line)
+            self._previous_reports[report] = line
+        else:
+            self._push_log("RX", line)
         if self.taught_pose and not self.taught_pose.done():
-            if line in {"READY", "LOG:EMERGENCY_STOP"}:
+            if line in {"READY", "LOG:EMERGENCY_STOP", "ERROR:LINK_LOST"}:
                 self.interrupt_arm()
             elif line == "ERROR:UNKNOWN_CMD:" + self.pose_command:
                 self.taught_pose.set_exception(ValueError("Firmware hiện tại chưa hỗ trợ lệnh này."))
-            elif self.pose_command.startswith(("ARM:MOVE:", "SERVO:")) and line.startswith("ERROR:ARM_"):
+            elif (self.pose_command == "HOME" or self.pose_command.startswith(("ARM:MOVE:", "SERVO:"))) and line.startswith("ERROR:ARM_"):
                 message = {
                     "ERROR:ARM_PWM_WRITE": "ESP32 không ghi được PWM tới PCA9685.",
                     "ERROR:ARM_PWM_NOT_READY": "ESP32 chưa khởi tạo được PCA9685.",
@@ -256,14 +248,15 @@ class SerialManager:
                         self.taught_pose.set_result(pose)
                 except ValueError:
                     pass
-        self.on_line(line)
+        if self.on_line:
+            self.on_line(line)
 
     def interrupt_arm(self):
         self.arm_stop_id += 1
         if self.taught_pose and not self.taught_pose.done():
             self.taught_pose.set_exception(ValueError("Lệnh dừng đã ngắt thao tác cánh tay."))
 
-    async def read_pose(self, command=None, prefix=None, expected=None) -> list[int]:
+    async def read_pose(self, command=None, prefix=None, expected=None, timeout: float = 4) -> list[int]:
         if self.taught_pose is not None:
             raise ValueError("Đang đọc một tư thế khác.")
         if command is None:
@@ -275,7 +268,7 @@ class SerialManager:
         try:
             if not self.send(command):
                 raise ValueError("ESP32 chưa kết nối.")
-            return await asyncio.wait_for(self.taught_pose, timeout=4)
+            return await asyncio.wait_for(self.taught_pose, timeout=timeout)
         except TimeoutError as exc:
             raise ValueError("ESP32 chưa trả tư thế. Kiểm tra phiên bản firmware.") from exc
         finally:
@@ -294,7 +287,7 @@ class SerialManager:
         elif line in {"SORT:READY", "SORT:DONE"}:
             self.belt_state = "RUNNING"
             self.sensor_blocked = False
-        elif line == "LOG:EMERGENCY_STOP" or line == "ERROR:SORT_LINK_LOST":
+        elif line in {"LOG:EMERGENCY_STOP", "ERROR:SORT_LINK_LOST", "ERROR:LINK_LOST"}:
             self.belt_state = "STOPPED"
             self.belt_rpm = 0.0
         elif line == "SENSOR:CLEAR":
@@ -304,6 +297,10 @@ class SerialManager:
             self.sensor_input = {"status": "unsupported"}
         elif line == "ARM:CAPS:XYZ1":
             self.arm_capability = "ready"
+        elif line == "PROTO:2":
+            self.protocol = 2
+        elif line == "ERROR:UNKNOWN_CMD:PROTO?":
+            self.protocol = 1
         elif line == "ERROR:UNKNOWN_CMD:ARM:CAPS":
             self.arm_capability = "unsupported"
         elif line == "ERROR:BELT_STALL":
@@ -330,7 +327,9 @@ class SerialManager:
                             pass
                     elif k.strip() == "stalled" and v.strip() in {"0", "1"}:
                         self.belt_stalled = v.strip() == "1"
-        elif line.startswith(("POS_CURRENT:", "ARM:POSE:", "ARM:DONE:")):
+                    elif k.strip() == "dir" and v.strip() in {"FWD", "REV"}:
+                        self.belt_direction = v.strip()
+        elif line.startswith(("POS_CURRENT:", "ARM:POSE:", "ARM:DONE:", "HOME:DONE:")):
             parts = line.rsplit(":", 1)[1].split(",")
             if len(parts) == 6:
                 try:
@@ -350,6 +349,8 @@ class SerialManager:
             "belt_state": self.belt_state,
             "belt_rpm": self.belt_rpm,
             "belt_stalled": self.belt_stalled,
+            "belt_direction": self.belt_direction,
+            "belt_speed_pct": self.belt_speed_pct,
             "sensor_blocked": self.sensor_blocked,
             "sensor_input": self.sensor_input,
             "last_ir_event": self.last_ir_event,
@@ -361,21 +362,21 @@ class SerialManager:
 
 
 class DualCameraManager:
-    """Manages 2 AVFoundation cameras via a single `cam_capture --dual` subprocess."""
+    """Receive JPEG frames from the camera helper for the current platform."""
 
     def __init__(self) -> None:
         self.uids: list[str] = ["", ""]
         self.labels: list[str] = ["", ""]
-        self.parallel: bool = False  # False = Shared USB 2.0 Hub alternating mode
+        self.parallel = False
         self.latest_jpeg: list[bytes | None] = [None, None]
         self.frame_counts: list[int] = [0, 0]
         self.fps: list[float] = [0.0, 0.0]
         self.last_frame_ts: list[float] = [0.0, 0.0]
         self.last_error: str = ""
+        self.errors = ["", ""]
         self._conds = [threading.Condition(), threading.Condition()]
         self._lock = threading.Lock()
         self._proc: subprocess.Popen | None = None
-        self._thread: threading.Thread | None = None
         self._stop = threading.Event()
 
     def start(self, uid0: str | None = None, uid1: str | None = None, parallel: bool | None = None) -> None:
@@ -396,12 +397,17 @@ class DualCameraManager:
                 self.frame_counts[slot] = 0
                 self.fps[slot] = 0.0
                 self.last_frame_ts[slot] = 0.0
+                self.errors[slot] = ""
         self.last_error = ""
         if not self.uids[0] and not self.uids[1]:
             return
-        self._stop.clear()
-        self._thread = threading.Thread(target=self._run_proc, daemon=True)
-        self._thread.start()
+        self._stop = threading.Event()
+        cmd = camera_helper_command("--dual", *self.uids)
+        if self.parallel:
+            cmd.append("--parallel")
+        threading.Thread(
+            target=self._run_proc, args=(cmd, self._stop, sys.platform == "win32"), daemon=True,
+        ).start()
 
     def stop(self) -> None:
         self._stop.set()
@@ -415,62 +421,75 @@ class DualCameraManager:
             except Exception:
                 try:
                     proc.kill()
+                    proc.wait(timeout=1.5)
                 except Exception:
                     pass
 
-    def _run_proc(self) -> None:
-        cmd = [str(CAM_HELPER), "--dual", self.uids[0], self.uids[1]]
-        if self.parallel:
-            cmd.append("--parallel")
+    def _run_proc(self, cmd: list[str], stopped: threading.Event, windows: bool) -> None:
         try:
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                bufsize=0,
-            )
-        except Exception as exc:
-            self.last_error = f"Cannot start cam_capture: {exc}"
+            with self._lock:
+                if stopped.is_set():
+                    return
+                proc = subprocess.Popen(
+                    cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
+                )
+                self._proc = proc
+        except OSError as exc:
+            if not stopped.is_set():
+                self.last_error = f"Cannot start camera helper: {exc}"
             return
-
-        with self._lock:
-            self._proc = proc
 
         stdout = proc.stdout
         assert stdout is not None
-        win_t0 = [time.time(), time.time()]
+        win_t0 = [time.monotonic()] * 2
         win_f = [0, 0]
 
         try:
-            while not self._stop.is_set():
+            while not stopped.is_set():
                 hdr = self._read_exact(stdout, 5)
                 if not hdr:
                     break
-                slot, length = struct.unpack(">BI", hdr)
-                if slot not in (0, 1) or length == 0 or length > 10_000_000:
-                    continue
+                channel, length = struct.unpack(">BI", hdr)
+                if channel >= (4 if windows else 2) or not 0 < length <= 10_000_000:
+                    raise ValueError("Invalid camera packet.")
                 payload = self._read_exact(stdout, length)
                 if not payload:
                     break
-                now = time.time()
+                slot = channel % 2
                 with self._conds[slot]:
-                    if self._stop.is_set() or proc is not self._proc:
+                    if stopped.is_set():
                         break
+                    if channel >= 2:
+                        self.errors[slot] = payload.decode("utf-8", errors="replace")
+                        self.latest_jpeg[slot] = None
+                        self._conds[slot].notify_all()
+                        continue
+                    frame_time = time.time()
+                    if windows:
+                        frame_time, = struct.unpack_from(">d", payload)
+                        payload = payload[8:]
                     self.latest_jpeg[slot] = payload
                     self.frame_counts[slot] += 1
-                    self.last_frame_ts[slot] = now
+                    self.last_frame_ts[slot] = frame_time
+                    now = time.monotonic()
+                    win_f[slot] += 1
+                    if now - win_t0[slot] >= 2.0:
+                        self.fps[slot] = round(win_f[slot] / (now - win_t0[slot]), 1)
+                        win_f[slot] = 0
+                        win_t0[slot] = now
                     self._conds[slot].notify_all()
-                win_f[slot] += 1
-                if now - win_t0[slot] >= 2.0:
-                    self.fps[slot] = round(win_f[slot] / (now - win_t0[slot]), 1)
-                    win_f[slot] = 0
-                    win_t0[slot] = now
+            if not stopped.is_set():
+                self.last_error = "Camera stream closed. Check and select the camera again."
         except Exception as exc:
-            if not self._stop.is_set():
+            if not stopped.is_set():
                 self.last_error = str(exc)
         finally:
-            if proc.poll() is None:
-                proc.terminate()
+            stdout.close()
+            with self._lock:
+                if proc is self._proc:
+                    self._proc = None
+                    proc.kill()
+                    proc.wait()
 
     @staticmethod
     def _read_exact(stream: Any, n: int) -> bytes | None:
@@ -498,7 +517,7 @@ class DualCameraManager:
         )
         cv2.putText(
             img,
-            (self.last_error or "Starting USB camera...")[:62],
+            (self.errors[slot] or self.last_error or "Waiting for camera frames...")[:62],
             (36, 198),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.55,
@@ -524,7 +543,7 @@ class DualCameraManager:
                 "active": self.latest_jpeg[s] is not None and (now - self.last_frame_ts[s] <= CAM_FRAME_TTL),
                 "fps": self.fps[s],
                 "frames": self.frame_counts[s],
-                "error": self.last_error,
+                "error": self.errors[s] or self.last_error,
             }
             for s in (0, 1)
         }
@@ -533,10 +552,6 @@ class DualCameraManager:
 serial_mgr = SerialManager()
 dual_cam = DualCameraManager()
 available_cameras: list[dict[str, Any]] = []
-pick_controller = PickController(
-    lambda cmd: serial_mgr.send(cmd), lambda: serial_mgr.connected,
-    lambda: dual_cam.uids[0], lambda: dual_cam.latest_frame(0),
-)
 
 
 def pick_setup_from_disk() -> PickSetup | None:
@@ -549,27 +564,35 @@ def pick_setup_from_disk() -> PickSetup | None:
 
 
 def require_manual():
-    if pick_controller.active:
-        raise HTTPException(409, "Dừng chế độ tự động trước khi chỉnh phần cứng hoặc camera.")
     if serial_mgr.arm_busy:
         raise HTTPException(409, "Đang chờ ESP32 xác nhận thao tác cánh tay.")
 
 
 def handle_hardware_line(line: str):
-    if line == "READY" and not pick_controller.active:
-        serial_mgr.send("BELT:STOP")
-    if line not in {"ERROR:UNKNOWN_CMD:SENSOR:STATUS", "ERROR:UNKNOWN_CMD:ARM:CAPS"}:
-        pick_controller.on_serial(line)
+    if line == "READY":
+        serial_mgr.initial_stop_pending = True
+        serial_mgr.belt_state = "UNKNOWN"
+        serial_mgr.protocol = None
+        serial_mgr.arm_capability = "waiting"
+        serial_mgr.servo_pose_reported = False
+        serial_mgr.send("STOP")
+    elif line == "PROTO:2":
+        serial_mgr.send("LINK:PING", log=False)
 
 
 async def poll_serial_status():
     while True:
         if serial_mgr.connected:
             if serial_mgr.initial_stop_pending:
-                serial_mgr.send("BELT:STOP", log=False)
+                serial_mgr.send("STOP", log=False)
+                serial_mgr.send("BELT:STATUS", log=False)
                 await asyncio.sleep(0.35)
                 continue
             serial_mgr.send("BELT:STATUS", log=False)
+            if serial_mgr.protocol is None:
+                serial_mgr.send("PROTO?", log=False)
+            elif serial_mgr.protocol == 2:
+                serial_mgr.send("LINK:PING", log=False)
             if serial_mgr.sensor_input["status"] != "unsupported":
                 serial_mgr.send("SENSOR:STATUS", log=False)
             if serial_mgr.arm_capability == "waiting":
@@ -585,13 +608,12 @@ async def lifespan(app: FastAPI):
     serial_mgr.set_loop(asyncio.get_running_loop())
     serial_mgr.on_line = handle_hardware_line
     if serial_mgr.connect()[0]:
-        serial_mgr.send("BELT:STOP")
-    available_cameras = list_av_cameras()
+        serial_mgr.send("STOP")
+    available_cameras = await asyncio.to_thread(list_cameras)
     usb_cams = [c for c in available_cameras if c.get("is_usb")]
     chosen = usb_cams[:1] if len(usb_cams) >= 1 else available_cameras[:1]
     uid0 = chosen[0]["uid"] if len(chosen) > 0 else ""
-    if len(chosen) > 0:
-        dual_cam.labels[0] = f"{chosen[0]['name']} ({chosen[0]['model']})"
+    dual_cam.labels[0] = f"{chosen[0]['name']} ({chosen[0]['model']})" if chosen else "OFF"
     dual_cam.labels[1] = "OFF"
     # Chỉ bật 1 cam mặc định để đạt full FPS, không nghẽn Hub USB
     dual_cam.start(uid0=uid0, uid1="", parallel=True)
@@ -600,8 +622,6 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         telemetry.cancel()
-        if pick_controller.active:
-            pick_controller.stop()
         serial_mgr.disconnect()
         dual_cam.stop()
 
@@ -636,6 +656,8 @@ class ServoReq(BaseModel):
 
 class BeltBackgroundReq(BaseModel):
     points: list[tuple[float, float]] | None = None
+    camera_uid: str | None = None
+    frame_size: tuple[int, int] | None = None
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -665,8 +687,8 @@ async def samples_script():
 async def get_status():
     return {
         "serial": serial_mgr.status(),
-        "pick": pick_controller.status(),
         "available_cameras": available_cameras,
+        "camera_provider": "opencv" if sys.platform == "win32" else "avfoundation",
         "cam_parallel_mode": dual_cam.parallel,
         "cameras": dual_cam.status_dict(),
         "logs": list(serial_mgr.logs)[-100:],
@@ -685,12 +707,12 @@ async def select_cam(slot_id: int, req: CamSelectReq):
     require_manual()
     if slot_id not in (0, 1):
         return JSONResponse({"ok": False, "error": "Invalid camera slot"}, status_code=404)
-    label = req.uid
-    for c in available_cameras:
-        if c["uid"] == req.uid:
-            label = f"{c['name']} ({c['model']})"
-            break
-    dual_cam.labels[slot_id] = label
+    camera = next((c for c in available_cameras if c["uid"] == req.uid), None)
+    if req.uid and camera is None:
+        raise HTTPException(404, "Camera không có trong danh sách thiết bị.")
+    if req.uid and req.uid == dual_cam.uids[1 - slot_id]:
+        raise HTTPException(409, "Camera này đang được dùng ở ô còn lại.")
+    dual_cam.labels[slot_id] = f"{camera['name']} ({camera['model']})" if camera else "OFF"
     if slot_id == 0:
         dual_cam.start(uid0=req.uid)
     else:
@@ -744,10 +766,10 @@ async def serial_disconnect():
 async def serial_command(req: CommandReq):
     command = req.command.strip()
     if "\r" in command or "\n" in command or command.startswith(("SORT:", "ARM:MOVE:")):
-        raise HTTPException(400, "Dùng bảng điều khiển tương ứng để gửi lệnh gắp hoặc di chuyển XYZ.")
+        raise HTTPException(400, "Nhập từng lệnh UART. Dùng bảng thử cánh tay để di chuyển XYZ.")
     if command == "STOP":
         serial_mgr.interrupt_arm()
-        ok = pick_controller.stop()
+        ok = serial_mgr.send("STOP")
     else:
         if command not in {"PING", "GETPOS", "BELT:STATUS", "SENSOR:STATUS"}:
             require_manual()
@@ -757,18 +779,18 @@ async def serial_command(req: CommandReq):
 
 @app.post("/api/system/start")
 async def system_start():
-    """Bật hệ thống: đưa cánh tay về HOME, reset trạng thái cảm biến và chạy băng chuyền."""
-    require_manual()
-    ok_home = serial_mgr.send("HOME")
-    ok_rel = ok_home and serial_mgr.send("RELEASE_OBJECT")
-    return {"ok": ok_home and ok_rel, "action": "SYSTEM_START"}
+    """Đợi tay về HOME trước khi thả băng chuyền."""
+    async with arm_session() as stop_id:
+        await read_home_pose()
+        check_arm_session(stop_id)
+        return {"ok": serial_mgr.send("RELEASE_OBJECT"), "action": "SYSTEM_START"}
 
 
 @app.post("/api/system/estop")
 async def system_estop():
     """Dừng khẩn cấp: ngắt ngay băng chuyền và dừng chuỗi chuyển động cánh tay."""
     serial_mgr.interrupt_arm()
-    ok = pick_controller.stop()
+    ok = serial_mgr.send("STOP")
     return {"ok": ok, "action": "EMERGENCY_STOP"}
 
 
@@ -802,8 +824,8 @@ async def belt_speed(req: SpeedReq):
 
 @app.post("/api/arm/home")
 async def arm_home():
-    require_manual()
-    return {"ok": serial_mgr.send("HOME")}
+    async with arm_session():
+        return {"ok": True, "pose": await read_home_pose()}
 
 
 @app.post("/api/arm/servo")
@@ -855,6 +877,11 @@ async def arm_session():
 def check_arm_session(stop_id: int):
     if stop_id != serial_mgr.arm_stop_id or serial_mgr.belt_state != "STOPPED":
         raise ValueError("Trạng thái dừng đã thay đổi. Đọc lại vị trí trước khi di chuyển.")
+
+
+async def read_home_pose() -> list[int]:
+    prefix = "HOME:DONE:" if serial_mgr.protocol == 2 else "POS_CURRENT:"
+    return await serial_mgr.read_pose("HOME", prefix, timeout=25)
 
 
 @app.get("/api/arm/setup")
@@ -953,8 +980,18 @@ async def arm_gripper(req: GripRequest):
 
 
 @app.get("/api/pick/setup")
-def get_pick_setup():
-    return pick_setup_from_disk()
+def get_pick_setup(summary: bool = False):
+    setup = pick_setup_from_disk()
+    if not summary:
+        return setup
+    camera_uid = dual_cam.uids[0]
+    background = belt_background(camera_uid) if camera_uid else None
+    return {
+        "camera_uid": camera_uid,
+        "calibration_camera_uid": setup.camera_uid if setup else None,
+        "calibration_frame_size": setup.frame_size if setup else None,
+        "background_frame_size": background.size if background else None,
+    }
 
 
 @app.post("/api/pick/setup")
@@ -1011,6 +1048,9 @@ async def capture_belt_background(req: BeltBackgroundReq):
     uid, jpeg, image = pick_snapshot()
     height, width = image.shape[:2]
     points = req.points
+    if (req.camera_uid is not None and req.camera_uid != uid
+            or req.frame_size is not None and req.frame_size != (width, height)):
+        points = None
     if points is None:
         existing = belt_background(uid)
         if existing and existing.size == (width, height):
@@ -1034,14 +1074,14 @@ async def capture_belt_background(req: BeltBackgroundReq):
 
 
 @app.get("/api/pick/frame")
-def get_pick_frame(locate: bool = False):
+def get_pick_frame(locate: bool = False, calibrated: bool = True):
     uid, jpeg, image = pick_snapshot()
     result = {
         "camera_uid": uid, "frame_size": [image.shape[1], image.shape[0]],
         "jpeg": base64.b64encode(jpeg).decode("ascii"),
     }
     if locate:
-        setup = pick_setup_from_disk()
+        setup = pick_setup_from_disk() if calibrated else None
         if setup is None or setup.camera_uid != uid:
             vision = belt_background(uid)
             found = vision.locate(image) if vision else {"status": "no_background"}
@@ -1071,23 +1111,6 @@ def locate_belt_live(after: float | None = None):
         "frame_size": [image.shape[1], image.shape[0]],
         "target": vision.locate(image) if vision else {"status": "no_background"},
     }
-
-
-@app.post("/api/pick/camera-trial")
-async def start_camera_trial():
-    require_manual()
-    if serial_mgr.belt_state != "STOPPED":
-        raise HTTPException(409, "Dừng băng chuyền trước khi bật chạy thử bằng camera.")
-    uid, _, image = pick_snapshot()
-    vision = belt_background(uid)
-    if vision is None:
-        raise HTTPException(409, "Chụp ảnh băng chuyền trống trước khi chạy thử.")
-    found = await asyncio.to_thread(vision.locate, image)
-    try:
-        pick_controller.start_camera_trial(vision, found)
-    except ValueError as exc:
-        raise HTTPException(409, str(exc)) from exc
-    return pick_controller.status()
 
 
 @app.post("/api/pick/pose")
@@ -1226,39 +1249,6 @@ def preview_sample_map():
         "frame_size": vision.size, "target": target, "predicted": predicted,
         "jpeg": base64.b64encode(jpeg).decode("ascii"),
     }
-
-
-@app.post("/api/pick/start")
-async def start_pick(samples: bool = False):
-    require_manual()
-    if serial_mgr.taught_pose is not None:
-        raise HTTPException(409, "Chờ đọc xong tư thế servo.")
-    if samples:
-        if serial_mgr.belt_state != "STOPPED":
-            raise HTTPException(409, "Dừng băng chuyền trước khi bật gắp theo mẫu.")
-        if serial_mgr.arm_capability != "ready" and serial_mgr.sensor_input.get("role") != "infeed":
-            raise HTTPException(409, "Cần nạp firmware hỗ trợ chu trình gắp. Bạn vẫn có thể lưu điểm và xem nội suy.")
-        uid, _, _, belt = sample_camera()
-        store = SampleStore(PICK_SAMPLE_DB)
-        try:
-            pick_controller.start(SamplePickVision(uid, belt, compatible_points(store, uid, belt.size),
-                                                  effective_routes(store)))
-        except ValueError as exc:
-            raise HTTPException(409, str(exc)) from exc
-        return pick_controller.status()
-    setup = pick_setup_from_disk()
-    if setup is None:
-        raise HTTPException(409, "Chưa lưu hiệu chuẩn vùng gắp và tư thế servo.")
-    if problem := setup.motion_problem():
-        raise HTTPException(409, problem)
-    uid, _, image = pick_snapshot()
-    if uid != setup.camera_uid or (image.shape[1], image.shape[0]) != setup.frame_size:
-        raise HTTPException(409, "Camera 1 hoặc độ phân giải đã đổi. Hãy hiệu chuẩn lại.")
-    try:
-        pick_controller.start(PickVision(setup))
-    except ValueError as exc:
-        raise HTTPException(409, str(exc)) from exc
-    return pick_controller.status()
 
 
 def mjpeg_generator(slot_id: int):

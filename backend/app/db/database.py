@@ -1,11 +1,11 @@
 """Quản lý kết nối SQLAlchemy và khởi tạo bảng cơ sở dữ liệu."""
 
 from collections.abc import Generator
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import settings
-from app.db.models import Base, ZoneTrajectory
+from app.db.models import Base, Parcel, ZoneTrajectory
 
 # Kịch bản mặc định (góc an toàn quanh homeAngles={77,77,100,78,90,90} của robot_teaching_web.ino)
 DEFAULT_ZONE_TRAJECTORIES: dict[str, tuple[str, str]] = {
@@ -45,6 +45,7 @@ def init_db(target_engine=None) -> None:
     Base.metadata.create_all(bind=eng)
 
     with Session(eng) as db:
+        db.execute(update(Parcel).where(Parcel.status == "PENDING_SORT").values(status="MANUAL_REVIEW"))
         for zone, (label, steps_payload) in DEFAULT_ZONE_TRAJECTORIES.items():
             if db.get(ZoneTrajectory, zone) is None:
                 db.add(ZoneTrajectory(zone=zone, label=label, steps_payload=steps_payload))

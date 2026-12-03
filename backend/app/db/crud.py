@@ -1,6 +1,6 @@
 """Các thao tác CRUD với bảng Parcel và ZoneTrajectory."""
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from app.db.models import Parcel, ZoneTrajectory
@@ -21,7 +21,7 @@ def create_parcel(
     image_path: str | None = None,
     status: str | None = None,
 ) -> Parcel:
-    resolved_status = status or ("MANUAL_REVIEW" if zone == "ERROR" else "SORTED")
+    resolved_status = status or ("MANUAL_REVIEW" if zone == "ERROR" else "DECODED")
     parcel = Parcel(
         tracking_code=tracking_code,
         raw_payload=raw_payload,
@@ -63,6 +63,15 @@ def list_parcels(
 
 def get_parcel(db: Session, parcel_id: int) -> Parcel | None:
     return db.get(Parcel, parcel_id)
+
+
+def finish_dispatch(db: Session, parcel_id: int, *, sorted_ok: bool) -> None:
+    db.execute(
+        update(Parcel)
+        .where(Parcel.id == parcel_id, Parcel.status == "PENDING_SORT")
+        .values(status="SORTED" if sorted_ok else "MANUAL_REVIEW")
+    )
+    db.commit()
 
 
 def resolve_parcel(

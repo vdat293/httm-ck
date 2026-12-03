@@ -59,9 +59,11 @@ flowchart LR
   * `DETECT` (yêu cầu Python chụp ảnh & phân loại)
   * `BELT_STATUS:rpm=<r>,duty=<d>,state=<S>`
   * `POS_CURRENT:b,s,e,w,t,g`
+  * `PROTO:2`, `LINK:PONG` và kết quả `ACK:<id>`, `DONE:<id>` hoặc `ERROR:<id>:<lý do>` cho lệnh có mã
 * **Python → ESP32:**
   * `PING`, `HOME`, `STOP`, `NO_DETECT`, `RELEASE_OBJECT`
   * `RUN:<step1>|<step2>|...` (mỗi step `"b,s,e,w,t,g"`)
+  * `PROTO?`, `LINK:PING` và `RUNID:<id>:<step1>|<step2>|...` cho backend quản lý trạng thái lệnh
   * `SERVO:<id>:<angle>`, `GETPOS`, `GETHOME`, `SETHOME:...`
   * `BELT:START`, `BELT:STOP`, `BELT:DIR:FWD|REV`, `BELT:SPEED:<pct>`, `BELT:PID:<Kp>,<Ki>,<Kd>`, `BELT:STATUS`
 
@@ -85,7 +87,7 @@ flowchart TD
     H --> K["Homography + góc OBB θ\nTính quỹ đạo gắp & xoay Tool Rotate"]
     E1 --> K
     E2 --> K
-    K --> L["Gửi lệnh RUN:... xuống ESP32\nLưu DB + Snapshot + Đẩy WebSocket"]
+    K --> L["Gửi RUNID kèm mã lệnh xuống ESP32\nCập nhật trạng thái khi nhận DONE cùng mã"]
 ```
 
 ### 4.1. Quy ước dữ liệu mã (Hỗ trợ cả 2 định dạng)
@@ -125,7 +127,7 @@ Sử dụng **SQLite** (mặc định khi phát triển/demo cục bộ) và tư
 | `confidence` | FLOAT | Độ tin cậy từ YOLO / OCR |
 | `pos_x` / `pos_y` / `angle_deg` | FLOAT | Tâm (mm) và góc xoay (độ) của bưu kiện |
 | `image_path` | VARCHAR(255) | Đường dẫn ảnh snapshot đã vẽ overlay |
-| `status` | VARCHAR(16) | `SORTED`, `MANUAL_REVIEW`, `RESOLVED` |
+| `status` | VARCHAR(16) | `DECODED`, `PENDING_SORT`, `SORTED`, `MANUAL_REVIEW`, `RESOLVED` |
 | `created_at` | DATETIME | Thời điểm xử lý |
 
 ### Bảng `zone_trajectories`

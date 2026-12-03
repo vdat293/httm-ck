@@ -6,6 +6,7 @@ import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from starlette.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
 from app.ai.decoder import DecodedParcel, decode_image_bytes, parse_parcel_payload
@@ -40,6 +41,7 @@ def _save_and_dispatch(
     dispatch_robot: bool,
     image_path: str | None = None,
 ) -> SortResultOut:
+    status = "PENDING_SORT" if dispatch_robot else None
     parcel = crud.create_parcel(
         db,
         tracking_code=decoded.tracking_code,
@@ -49,20 +51,36 @@ def _save_and_dispatch(
         detect_method=decoded.detect_method,
         confidence=decoded.confidence,
         image_path=image_path,
+        status=status,
     )
 
     robot_reply: str | None = None
-    dispatched = False
+    command_id = None
     if dispatch_robot:
         traj = crud.get_zone_trajectory(db, decoded.zone)
-        if traj is not None and esp32_client.state.connected:
-            robot_reply = esp32_client.run_sequence(traj.steps_payload)
-            dispatched = True
+        if traj is None:
+            robot_reply = "ERROR:NO_TRAJECTORY"
+            crud.finish_dispatch(db, parcel.id, sorted_ok=False)
+        else:
+            bind = db.get_bind()
+            parcel_id = parcel.id
+            steps = traj.steps_payload
+            db.commit()
+
+            def on_result(reply: str) -> None:
+                with Session(bind) as result_db:
+                    crud.finish_dispatch(result_db, parcel_id, sorted_ok=reply == "DONE" and decoded.zone != "ERROR")
+
+            command_id, robot_reply = esp32_client.start_tracked_run(steps, on_result)
+            if command_id is None:
+                crud.finish_dispatch(db, parcel_id, sorted_ok=False)
+        db.refresh(parcel)
 
     return SortResultOut(
         parcel=ParcelOut.model_validate(parcel),
-        robot_dispatched=dispatched,
+        robot_dispatched=command_id is not None,
         robot_reply=robot_reply,
+        robot_command_id=command_id,
     )
 
 
@@ -98,7 +116,7 @@ async def decode_image_and_sort(
         raise HTTPException(status_code=400, detail="File ảnh rỗng.")
 
     try:
-        decoded, _ = decode_image_bytes(raw_bytes)
+        decoded, _ = await run_in_threadpool(decode_image_bytes, raw_bytes)
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -108,7 +126,8 @@ async def decode_image_and_sort(
     snap_path = settings.snapshots_dir / filename
     snap_path.write_bytes(raw_bytes)
 
-    return _save_and_dispatch(
+    return await run_in_threadpool(
+        _save_and_dispatch,
         db,
         decoded,
         dispatch_robot=dispatch_robot,
@@ -169,19 +188,37 @@ def hardware_logs(limit: int = Query(30, ge=1, le=100)):
 
 @router.post("/hardware/belt")
 def control_belt(req: BeltControlRequest):
-    reply = esp32_client.set_belt(req.action, speed_pct=req.speed_pct, direction=req.direction)
+    try:
+        reply = esp32_client.set_belt(req.action, speed_pct=req.speed_pct, direction=req.direction)
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc)) from exc
     return {"reply": reply, "status": esp32_client.status_dict()}
 
 
 @router.post("/hardware/robot/home")
 def robot_home():
-    reply = esp32_client.home()
+    try:
+        reply = esp32_client.home()
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc)) from exc
     return {"reply": reply, "status": esp32_client.status_dict()}
 
 
 @router.post("/hardware/robot/servo")
 def robot_servo(req: ServoControlRequest):
-    reply = esp32_client.set_servo(req.servo_id, req.angle)
+    try:
+        reply = esp32_client.set_servo(req.servo_id, req.angle)
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    return {"reply": reply, "status": esp32_client.status_dict()}
+
+
+@router.post("/hardware/stop")
+def emergency_stop():
+    try:
+        reply = esp32_client.stop()
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc)) from exc
     return {"reply": reply, "status": esp32_client.status_dict()}
 
 

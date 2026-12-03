@@ -81,6 +81,52 @@ def test_pick_preview_locates_light_top_and_only_uses_code_on_object(monkeypatch
     assert client.get("/api/pick/frame?locate=true").status_code == 409
 
 
+def test_pick_vision_compensates_exposure_and_blocks_scene_changes():
+    setup, _, _ = setup_and_frames()
+    background = np.full((360, 480, 3), 75, np.uint8)
+    vision = PickVision(setup.model_copy(update={
+        "background": base64.b64encode(jpeg(background)).decode(), "light_top": False,
+    }))
+    brighter = background + 34
+    assert vision.locate(brighter)["status"] == "empty"
+    assert vision.locate(background + 80)["status"] == "scene_changed"
+    cv2.rectangle(brighter, (170, 115), (280, 215), (180, 165, 150), cv2.FILLED)
+    target = vision.locate(brighter)
+    assert target["status"] == "located"
+    assert np.allclose(target["center_px"], [225, 165], atol=2)
+    assert np.allclose(target["bbox"], [170, 115, 281, 216], atol=2)
+
+
+def test_background_capture_reuses_points_only_for_the_same_camera(monkeypatch, tmp_path):
+    setup, background, _ = setup_and_frames()
+    camera = server.DualCameraManager()
+    camera.uids[0] = setup.camera_uid
+    camera.latest_jpeg[0] = jpeg(background)
+    camera.last_frame_ts[0] = time.time()
+    monkeypatch.setattr(server, "dual_cam", camera)
+    monkeypatch.setattr(server, "BELT_BACKGROUND_FILE", tmp_path / "belt_background.json")
+    monkeypatch.setattr(server, "PICK_SETUP_FILE", tmp_path / "pick_setup.json")
+    client = TestClient(server.app)
+
+    response = client.post("/api/pick/background", json={
+        "camera_uid": "old-camera", "frame_size": [1920, 1080],
+        "points": [[500, 100], [1200, 100], [1200, 800], [500, 800]],
+    })
+    assert response.status_code == 200
+    assert response.json()["points"] == [[0, 0], [479, 0], [479, 359], [0, 359]]
+
+    assert client.post("/api/pick/setup", json=setup.model_dump(mode="json")).status_code == 200
+    current = background.copy()
+    cv2.circle(current, (40, 150), 25, (245, 245, 245), cv2.FILLED)
+    camera.latest_jpeg[0] = jpeg(current)
+    camera.last_frame_ts[0] = time.time()
+    assert client.get("/api/pick/frame?locate=true").json()["target"]["status"] == "empty"
+    target = client.get("/api/pick/frame?locate=true&calibrated=false").json()["target"]
+    assert target["status"] == "located"
+    assert np.allclose(target["center_px"], [40, 150], atol=2)
+    assert "xy_mm" not in target
+
+
 def test_taught_sequence_approaches_grips_lifts_and_returns_to_transit():
     setup, _, _ = setup_and_frames()
     sequence = pick_sequence(setup, [150, 114], "TRUNG")
@@ -97,13 +143,13 @@ def test_taught_sequence_approaches_grips_lifts_and_returns_to_transit():
 
 def test_detect_only_picks_fresh_stable_frames_and_estop_cancels(monkeypatch):
     setup, _, frame = setup_and_frames()
-    encoded = jpeg(frame)
     stale_timestamp = time.time() - 0.25
     monkeypatch.setattr(pick_controller, "SETTLE_SECONDS", 0.01)
     monkeypatch.setattr(pick_controller, "LOCATE_TIMEOUT_SECONDS", 0.85)
 
     async def exercise():
         commands = []
+        encoded = jpeg(frame)
         frame_time = None
         controller = PickController(
             lambda cmd: commands.append(cmd) or True,
@@ -156,6 +202,17 @@ def test_detect_only_picks_fresh_stable_frames_and_estop_cancels(monkeypatch):
         await asyncio.wait_for(controller.worker, timeout=1.5)
         assert controller.state == "fault"
         assert commands[-1] == "STOP"
+
+        frame_time = None
+        controller.start(PickVision(setup))
+        controller.on_serial("SORT:READY")
+        await confirm_camera_hold()
+        encoded = jpeg(np.full_like(frame, 245))
+        await asyncio.wait_for(controller.worker, timeout=1)
+        assert controller.state == "fault"
+        assert controller.message == pick_controller.VISION_ERRORS["scene_changed"]
+        assert commands[-1] == "STOP"
+        assert sum(command.startswith("SORT:PICK:") for command in commands) == 1
 
     asyncio.run(exercise())
 

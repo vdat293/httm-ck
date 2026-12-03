@@ -25,7 +25,7 @@ class Parcel(Base):
     pos_y = Column(Float, nullable=True)
     angle_deg = Column(Float, nullable=True)
     image_path = Column(String(255), nullable=True)
-    status = Column(String(16), default="SORTED")  # SORTED | MANUAL_REVIEW | RESOLVED
+    status = Column(String(16), default="DECODED")
     created_at = Column(DateTime(timezone=True), default=_utcnow, index=True)
 
 
