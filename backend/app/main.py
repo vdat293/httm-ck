@@ -1,11 +1,26 @@
 """Entrypoint FastAPI cho Hệ thống phân loại bưu kiện thông minh."""
 
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.routes import esp32_client, router
 from app.core.config import settings
+from app.db.database import init_db
 
-app = FastAPI(title=settings.app_name, debug=settings.debug)
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    init_db()
+    esp32_client.connect()
+    try:
+        yield
+    finally:
+        esp32_client.disconnect()
+
+
+app = FastAPI(title=settings.app_name, debug=settings.debug, lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -15,12 +30,4 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-
-@app.get("/api/health")
-def health_check():
-    """Kiểm tra trạng thái dịch vụ Backend."""
-    return {
-        "status": "ok",
-        "app": settings.app_name,
-        "valid_zones": list(settings.valid_zones),
-    }
+app.include_router(router)

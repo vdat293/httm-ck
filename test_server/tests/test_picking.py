@@ -1,0 +1,232 @@
+import asyncio
+import base64
+import time
+
+import cv2
+import numpy as np
+import zxingcpp
+from fastapi.testclient import TestClient
+
+from test_server import pick_controller, server
+from test_server.belt_detection import BeltVision
+from test_server.pick_controller import PickController
+from test_server.picking import PickSetup, PickVision, pick_sequence
+
+
+def jpeg(image):
+    ok, encoded = cv2.imencode(".jpg", image)
+    assert ok
+    return encoded.tobytes()
+
+
+def setup_and_frames():
+    background = np.full((360, 480, 3), (67, 103, 32), np.uint8)
+    frame = background.copy()
+    cv2.rectangle(frame, (165, 150), (310, 253), (72, 88, 139), cv2.FILLED)
+    cv2.ellipse(frame, (237, 151), (74, 56), 0, 0, 360, (245, 245, 245), cv2.FILLED)
+    symbol = zxingcpp.create_barcode("BAC-012", zxingcpp.BarcodeFormat.QRCode)
+    mark = np.asarray(zxingcpp.write_barcode_to_image(symbol, scale=3))
+    h, w = mark.shape
+    frame[112:112 + h, 199:199 + w] = mark[:, :, None]
+    cv2.rectangle(frame, (375, 105), (425, 155), (236, 236, 236), cv2.FILLED)
+    # An unrelated label on the far side of the conveyor must not choose the zone.
+    unrelated = zxingcpp.create_barcode("NAM-991", zxingcpp.BarcodeFormat.QRCode)
+    mark = np.asarray(zxingcpp.write_barcode_to_image(unrelated, scale=3))
+    h, w = mark.shape
+    frame[75:75 + h, 388:388 + w] = mark[:, :, None]
+
+    poses = {"transit": [77, 77, 100, 78, 90, 40], "closed": [77, 77, 100, 78, 90, 80]}
+    for i, location in enumerate(("pick_0", "pick_1", "pick_2", "pick_3", "BAC", "TRUNG", "NAM", "ERROR")):
+        poses[location + "_above"] = [60 + 10 * i, 65, 100, 78, 90, 40]
+        poses[location + "_down"] = [60 + 10 * i, 75, 110, 78, 90, 40]
+
+    setup = PickSetup(camera_uid="belt-camera", frame_size=(480, 360),
+                      background=base64.b64encode(jpeg(background)).decode(),
+                      points=[(80, 66), (380, 66), (380, 294), (80, 294)],
+                      width_mm=300, depth_mm=228, light_top=True, poses=poses)
+    # Keep the unrelated label entirely beyond the calibrated region.
+    frame[:, 375:388] = background[:, 375:388]
+    return setup, background, frame
+
+
+def test_pick_preview_locates_light_top_and_only_uses_code_on_object(monkeypatch, tmp_path):
+    setup, background, frame = setup_and_frames()
+    camera = server.DualCameraManager()
+    camera.uids[0] = setup.camera_uid
+    camera.latest_jpeg[0] = jpeg(frame)
+    camera.last_frame_ts[0] = time.time()
+    monkeypatch.setattr(server, "dual_cam", camera)
+    monkeypatch.setattr(server, "PICK_SETUP_FILE", tmp_path / "pick_setup.json")
+    client = TestClient(server.app)
+
+    assert client.post("/api/pick/setup", json=setup.model_dump(mode="json")).json() == {
+        "ok": True, "motion_problem": None,
+    }
+    assert client.get("/api/pick/setup").json()["points"] == setup.model_dump(mode="json")["points"]
+    result = client.get("/api/pick/frame?locate=true").json()["target"]
+
+    assert result["status"] == "located"
+    assert np.allclose(result["center_px"], [237, 151], atol=3)
+    assert np.allclose(result["xy_mm"], [157, 85], atol=3)
+    assert result["zone"] == "BAC"
+    vision = PickVision(setup)
+    assert vision.locate(background)["status"] == "empty"
+    multiple = frame.copy()
+    cv2.circle(multiple, (119, 215), 23, (240, 240, 240), cv2.FILLED)
+    assert vision.locate(multiple)["status"] == "multiple"
+    clipped = background.copy()
+    cv2.circle(clipped, (84, 215), 28, (240, 240, 240), cv2.FILLED)
+    assert vision.locate(clipped)["status"] == "edge"
+    camera.last_frame_ts[0] -= 3
+    assert client.get("/api/pick/frame?locate=true").status_code == 409
+
+
+def test_taught_sequence_approaches_grips_lifts_and_returns_to_transit():
+    setup, _, _ = setup_and_frames()
+    sequence = pick_sequence(setup, [150, 114], "TRUNG")
+    steps = [list(map(int, pose.split(","))) for pose in sequence.split("|")]
+    assert len(steps) == 10
+    assert steps[0] == [75, 65, 100, 78, 90, 40]
+    assert steps[1][:5] == steps[2][:5] == [75, 75, 110, 78, 90]
+    assert steps[2][5] == steps[3][5] == steps[4][5] == 80
+    assert steps[5][:5] == setup.poses["TRUNG_above"][:5]
+    assert steps[6][:5] == steps[7][:5] == setup.poses["TRUNG_down"][:5]
+    assert steps[7][5] == 40
+    assert steps[-1] == setup.poses["transit"]
+
+
+def test_detect_only_picks_fresh_stable_frames_and_estop_cancels(monkeypatch):
+    setup, _, frame = setup_and_frames()
+    encoded = jpeg(frame)
+    stale_timestamp = time.time() - 0.25
+    monkeypatch.setattr(pick_controller, "SETTLE_SECONDS", 0.01)
+    monkeypatch.setattr(pick_controller, "LOCATE_TIMEOUT_SECONDS", 0.85)
+
+    async def exercise():
+        commands = []
+        frame_time = None
+        controller = PickController(
+            lambda cmd: commands.append(cmd) or True,
+            lambda: True, lambda: setup.camera_uid,
+            lambda: (encoded, time.time() if frame_time is None else frame_time),
+        )
+
+        async def confirm_camera_hold():
+            await asyncio.wait_for(controller.watcher, timeout=1)
+            assert commands[-1] == "SORT:HOLD"
+            assert controller.state == "requesting_hold"
+            controller.on_serial("SORT:HELD_CAMERA")
+            controller.on_serial("DETECT")
+            assert controller.state == "locating"
+
+        controller.start(PickVision(setup))
+        assert commands == ["SORT:ARM:77,77,100,78,90,40"]
+        controller.on_serial("SORT:READY")
+        controller.on_serial("SENSOR:BLOCK")
+        assert controller.state == "waiting"
+        assert len(commands) == 1
+        await confirm_camera_hold()
+        frame_time = time.time() - 0.15
+        await asyncio.sleep(0.15)
+        assert len(commands) == 2
+        frame_time = time.time()
+        await asyncio.sleep(0.18)
+        assert len(commands) == 2  # Same JPEG timestamp never counts twice.
+        frame_time = time.time()
+        await asyncio.wait_for(controller.worker, timeout=1)
+        assert commands[-1].startswith("SORT:PICK:")
+        assert controller.target["zone"] == "BAC"
+        controller.on_serial("DONE")  # Manual HOME/RUN acknowledgement.
+        assert controller.state == "picking"
+        controller.on_serial("SORT:DONE")
+        assert controller.state == "waiting"
+
+        frame_time = None
+        await confirm_camera_hold()
+        worker = controller.worker
+        controller.stop()
+        await asyncio.gather(worker, return_exceptions=True)
+        assert commands[-1] == "STOP"
+        assert sum(command.startswith("SORT:PICK:") for command in commands) == 1
+
+        controller.start(PickVision(setup))
+        controller.on_serial("SORT:READY")
+        await confirm_camera_hold()
+        frame_time = stale_timestamp
+        await asyncio.wait_for(controller.worker, timeout=1.5)
+        assert controller.state == "fault"
+        assert commands[-1] == "STOP"
+
+    asyncio.run(exercise())
+
+
+def test_camera_trial_boxes_objects_of_different_colors_and_stops_with_legacy_firmware():
+    empty = np.full((360, 480, 3), (148, 175, 197), np.uint8)
+    cv2.rectangle(empty, (65, 75), (479, 285), (68, 99, 42), cv2.FILLED)
+    frame = empty.copy()
+    cv2.rectangle(frame, (165, 143), (285, 239), (119, 127, 149), cv2.FILLED)
+    cv2.ellipse(frame, (225, 144), (60, 47), 0, 0, 360, (244, 244, 244), cv2.FILLED)
+    vision = BeltVision(empty, [(65, 75), (479, 75), (479, 285), (65, 285)])
+    target = vision.locate(frame)
+    assert target["status"] == "located"
+    assert abs(target["center_px"][0] - 225) < 5
+    assert target["bbox"][3] >= 237
+    assert vision.locate(empty)["status"] == "empty"
+    partial = empty.copy()
+    cv2.circle(partial, (468, 158), 55, (156, 52, 114), cv2.FILLED)
+    assert vision.locate(partial)["status"] == "partial"
+    assert "center_px" not in vision.locate(partial)
+
+    for color in ((156, 52, 114), (24, 25, 24), (43, 152, 53)):
+        colored = empty.copy()
+        cv2.rectangle(colored, (165, 105), (285, 239), color, cv2.FILLED)
+        assert np.allclose(vision.locate(colored)["bbox"], [165, 105, 286, 240], atol=2)
+
+    async def exercise():
+        commands = []
+        current = jpeg(empty)
+        controller = PickController(
+            lambda cmd: commands.append(cmd) or True,
+            lambda: True, lambda: "belt-camera", lambda: (current, time.time()),
+        )
+        controller.start_camera_trial(vision, vision.locate(empty))
+        assert commands == ["BELT:START"]
+        controller.on_serial("SENSOR:BLOCK")
+        current = jpeg(partial)
+        await asyncio.sleep(0.22)
+        assert controller.state == "trial"
+        assert commands == ["BELT:START"]
+        current = jpeg(frame)
+        await asyncio.wait_for(controller.watcher, timeout=1)
+        assert commands == ["BELT:START", "BELT:STOP"]
+        controller.on_serial("BELT_STATUS:rpm=0.0,duty=0,state=STOPPED")
+        assert controller.state == "holding" and not controller.active
+
+        controller.start_camera_trial(vision, target)
+        assert commands[-1] == "BELT:STOP"
+        assert commands.count("BELT:START") == 1
+        controller.on_serial("BELT_STATUS:rpm=0.0,duty=0,state=STOPPED")
+
+    asyncio.run(exercise())
+
+
+def test_serial_status_distinguishes_unsupported_ir_and_real_gpio_reports():
+    serial = server.SerialManager()
+    serial.connected = True
+    assert not serial.status()["uart_live"]
+    serial._parse_rx("PONG")
+    assert serial.status()["uart_live"]
+    serial._parse_rx("ERROR:UNKNOWN_CMD:SENSOR:STATUS")
+    assert serial.status()["sensor_input"]["status"] == "unsupported"
+    serial._parse_rx("SENSOR_LEVEL:gpio=19,level=HIGH,active=0")
+    assert not serial.status()["sensor_input"]["active"]
+    serial._parse_rx("SENSOR_LEVEL:gpio=19,level=LOW,active=1")
+    assert serial.status()["sensor_input"]["active"]
+    assert serial.status()["sensor_input"]["gpio"] == "19"
+    serial._parse_rx("BELT_STATUS:rpm=15.0,duty=60,state=RUNNING")
+    serial._parse_rx("SENSOR:BLOCK")
+    assert serial.status()["last_ir_event"]["blocked"]
+    assert serial.status()["belt_state"] == "RUNNING"
+    assert serial.status()["belt_rpm"] == 15.0
+    serial._parse_rx("SORT:HELD_CAMERA")
+    assert serial.status()["belt_state"] == "STOPPED"

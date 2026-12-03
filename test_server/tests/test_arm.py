@@ -1,0 +1,89 @@
+from unittest.mock import AsyncMock
+
+import pytest
+from fastapi.testclient import TestClient
+
+from test_server import server
+from test_server.arm_kinematics import ArmGeometry, ArmSetup, JointCalibration, Position
+
+
+def arm_geometry():
+    joints = [
+        JointCalibration(servo_reference=90, physical_reference=angle, direction=direction,
+                         minimum=20, maximum=160)
+        for angle, direction in ((0, -1), (40, 1), (-65, 1), (-35, -1))
+    ]
+    return ArmGeometry(shoulder_height_mm=120, shoulder_offset_mm=15, upper_mm=135,
+                       forearm_mm=115, tool_mm=45, minimum_z_mm=30, joints=joints)
+
+
+def test_cartesian_jog_keeps_tool_pitch_and_gripper():
+    geometry = arm_geometry()
+    initial = [90, 90, 90, 90, 66, 123]
+    origin = geometry.forward(initial)
+
+    for axis in ("x", "y", "z"):
+        desired = origin.model_copy(update={axis: getattr(origin, axis) + 5})
+        pose, actual = geometry.jog(initial, desired)
+        assert pose[4:] == initial[4:]
+        assert actual.values() == pytest.approx(desired.values(), abs=2.5)
+        before = sum(joint.physical(angle) for joint, angle in zip(geometry.joints[1:], initial[1:4]))
+        after = sum(joint.physical(angle) for joint, angle in zip(geometry.joints[1:], pose[1:4]))
+        assert after == pytest.approx(before, abs=0.03)
+
+    with pytest.raises(ValueError, match="25 mm"):
+        geometry.jog(initial, Position(x=origin.x + 100, y=origin.y, z=origin.z))
+    restricted = geometry.model_copy(update={"minimum_z_mm": origin.z - 2})
+    with pytest.raises(ValueError, match="giới hạn Z"):
+        restricted.jog(initial, origin.model_copy(update={"z": origin.z - 5}))
+    near_limit = geometry.model_copy(update={"joints": [
+        joint.model_copy(update={"minimum": 89, "maximum": 91}) for joint in geometry.joints
+    ]})
+    with pytest.raises(ValueError, match="giới hạn góc"):
+        near_limit.jog(initial, origin.model_copy(update={"y": origin.y + 20}))
+
+
+def test_gripper_and_xyz_use_confirmed_serial_pose_and_keep_belt_stopped(monkeypatch, tmp_path):
+    serial = server.SerialManager()
+    serial.connected = True
+    serial.belt_state = "STOPPED"
+    serial.arm_capability = "unsupported"
+    pose = [90, 90, 90, 90, 66, 123]
+
+    async def reply(command="GETPOS", prefix="POS_CURRENT:", expected=None):
+        if expected is not None:
+            pose[:] = expected
+        return pose.copy()
+
+    read = AsyncMock(side_effect=reply)
+    serial.read_pose = read
+    monkeypatch.setattr(server, "serial_mgr", serial)
+    monkeypatch.setattr(server, "ARM_SETUP_FILE", tmp_path / "arm_setup.json")
+    server.save_arm_setup(ArmSetup(geometry=arm_geometry()))
+    client = TestClient(server.app)
+
+    assert client.post("/api/arm/gripper", json={"action": "save_open"}).json()["setup"]["gripper_open"] == 123
+    assert client.post("/api/arm/gripper", json={"action": "step", "delta": -3}).json()["pose"][5] == 120
+    assert client.post("/api/arm/gripper", json={"action": "save_closed"}).json()["setup"]["gripper_closed"] == 120
+    assert client.post("/api/arm/gripper", json={"action": "open"}).json()["pose"][5] == 123
+    assert client.post("/api/arm/gripper", json={"action": "close"}).json()["pose"][5] == 120
+
+    # This board still handles one SERVO command even though it lacks ARM:MOVE.
+    moved_joint = client.post("/api/arm/joint", json={"joint": 3, "delta": -5})
+    assert moved_joint.status_code == 200
+    assert moved_joint.json()["pose"] == [90, 90, 90, 85, 66, 120]
+    assert read.await_args.args == ("SERVO:3:85",)
+
+    assert client.post("/api/arm/jog", json={"axis": "z", "delta_mm": 5}).status_code == 409
+    serial.arm_capability = "ready"
+    moved = client.post("/api/arm/jog", json={"axis": "z", "delta_mm": 5})
+    assert moved.status_code == 200
+    command, prefix, expected = read.await_args.args
+    assert command.startswith("ARM:MOVE:")
+    assert prefix == "ARM:DONE:"
+    assert expected[4:] == [66, 120]
+    assert serial.belt_state == "STOPPED"
+
+    serial.belt_state = "RUNNING"
+    assert client.post("/api/arm/joint", json={"joint": 3, "delta": 2}).status_code == 409
+    assert client.post("/api/arm/gripper", json={"action": "open"}).status_code == 409

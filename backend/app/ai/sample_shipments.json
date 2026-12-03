@@ -1,0 +1,62 @@
+[
+  {
+    "id": "260101",
+    "sender": {"name": "Nguyễn Minh An", "shop": "Mộc Lab"},
+    "recipient": {"name": "Trần Bảo Ngọc", "address": "Điểm nhận N01", "province": "Hà Nội"},
+    "weight_g": 450
+  },
+  {
+    "id": "260102",
+    "sender": {"name": "Lê Anh Tú", "shop": "Xưởng Giấy Mây"},
+    "recipient": {"name": "Phạm Hải Yến", "address": "Điểm nhận N02", "province": "Hải Phòng"},
+    "weight_g": 320
+  },
+  {
+    "id": "260103",
+    "sender": {"name": "Hoàng Gia Hân", "shop": "Nhà Vải Lam"},
+    "recipient": {"name": "Vũ Đức Long", "address": "Điểm nhận N03", "province": "Hà Nội"},
+    "weight_g": 780
+  },
+  {
+    "id": "260104",
+    "sender": {"name": "Đỗ Khánh Linh", "shop": "Mộc Lab"},
+    "recipient": {"name": "Bùi Minh Khang", "address": "Điểm nhận T01", "province": "Đà Nẵng"},
+    "weight_g": 620
+  },
+  {
+    "id": "260105",
+    "sender": {"name": "Trịnh Hoàng Mai", "shop": "Nắng Studio"},
+    "recipient": {"name": "Phan Thanh Hà", "address": "Điểm nhận T02", "province": "Huế"},
+    "weight_g": 510
+  },
+  {
+    "id": "260106",
+    "sender": {"name": "Lương Anh Duy", "shop": "Góc Gốm"},
+    "recipient": {"name": "Ngô Thảo My", "address": "Điểm nhận T03", "province": "Đà Nẵng"},
+    "weight_g": 920
+  },
+  {
+    "id": "260107",
+    "sender": {"name": "Tạ Bảo Trâm", "shop": "Xưởng Giấy Mây"},
+    "recipient": {"name": "Hồ Trung Kiên", "address": "Điểm nhận S01", "province": "TP.HCM"},
+    "weight_g": 260
+  },
+  {
+    "id": "260108",
+    "sender": {"name": "Lý Quang Huy", "shop": "Nắng Studio"},
+    "recipient": {"name": "Đinh Mai Vy", "address": "Điểm nhận S02", "province": "Cần Thơ"},
+    "weight_g": 680
+  },
+  {
+    "id": "260109",
+    "sender": {"name": "Cao Thùy Dương", "shop": "Nhà Vải Lam"},
+    "recipient": {"name": "Dương Gia Bảo", "address": "Điểm nhận S03", "province": "TP.HCM"},
+    "weight_g": 570
+  },
+  {
+    "id": "260110",
+    "sender": {"name": "Lâm Nhật Minh", "shop": "Góc Gốm"},
+    "recipient": {"name": "Hà Hồng Nhung", "address": "Điểm nhận S04", "province": "Cần Thơ"},
+    "weight_g": 380
+  }
+]

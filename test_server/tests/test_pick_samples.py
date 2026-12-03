@@ -1,0 +1,109 @@
+import time
+from unittest.mock import AsyncMock, Mock
+
+import cv2
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+from test_server import server
+from test_server.pick_samples import ROUTE_NAMES, SampleMap, SamplePickVision
+
+
+def test_piecewise_interpolation_uses_only_surrounding_points():
+    centers = [(30, 30), (130, 30), (30, 130), (130, 130)]
+    points = [
+        {
+            "id": str(index), "center_px": [x, y], "pose": [x, y, 60, 75, 90, 110],
+            "above_pose": [x, y, 45, 75, 90, 80],
+        }
+        for index, (x, y) in enumerate(centers)
+    ]
+    mapping = SampleMap(points, (160, 160))
+    guessed = mapping.predict([56, 82])
+    assert guessed["pose"] == [56, 82, 60, 75, 90, 110]
+    assert guessed["above_pose"] == [56, 82, 45, 75, 90, 80]
+    assert mapping.predict([130, 30])["pose"] == points[1]["pose"]
+    with pytest.raises(ValueError, match="ngoài vùng"):
+        mapping.predict([10, 10])
+    assert not SampleMap([*points[:2], dict(points[2], center_px=[90, 30])], (160, 160)).triangles
+
+
+def test_sample_saves_camera_anchor_two_photos_and_fresh_pose(monkeypatch, tmp_path):
+    empty = np.full((360, 480, 3), (62, 95, 39), np.uint8)
+    camera = server.DualCameraManager()
+    camera.uids[0] = "test-camera"
+    serial = server.SerialManager()
+    serial.connected = True
+    serial.belt_state = "STOPPED"
+    serial.arm_capability = "unsupported"
+    serial.read_pose = AsyncMock()
+    monkeypatch.setattr(server, "dual_cam", camera)
+    monkeypatch.setattr(server, "serial_mgr", serial)
+    monkeypatch.setattr(server, "PICK_SAMPLE_DB", tmp_path / "samples.sqlite3")
+    monkeypatch.setattr(server, "PICK_SETUP_FILE", tmp_path / "pick_setup.json")
+    monkeypatch.setattr(server, "BELT_BACKGROUND_FILE", tmp_path / "background.json")
+    monkeypatch.setattr(server, "sample_drafts", {})
+    client = TestClient(server.app)
+
+    def publish(image):
+        ok, encoded = cv2.imencode(".jpg", image)
+        assert ok
+        camera.latest_jpeg[0] = encoded.tobytes()
+        camera.last_frame_ts[0] = time.time()
+        return camera.latest_jpeg[0]
+
+    def put_object(point):
+        image = empty.copy()
+        cv2.circle(image, point, 31, (165, 50, 135), cv2.FILLED)
+        return image
+
+    publish(empty)
+    assert client.post("/api/pick/background", json={}).status_code == 200
+
+    samples = []
+    for index, location in enumerate(((130, 100), (345, 100), (130, 262))):
+        picture = put_object(location)
+        clean_photo = publish(picture)
+        capture = client.post("/api/pick/samples/capture").json()
+        key = capture["id"]
+        assert capture["target"]["center_px"] == pytest.approx(location, abs=2)
+        serial.read_pose.return_value = [72 + 30 * index, 83, 87, 88, 90, 74]
+        assert client.post(f"/api/pick/samples/{key}/above").status_code == 200
+        cv2.rectangle(picture, (location[0] - 15, 0), (location[0] + 15, location[1]), (90, 90, 90), cv2.FILLED)
+        grip_photo = publish(picture)
+        serial.read_pose.return_value = [72 + 30 * index, 93, 97, 88, 90, 110]
+        saved = client.post(f"/api/pick/samples/{key}/save")
+        assert saved.status_code == 200
+        assert saved.json()["pose"] == serial.read_pose.return_value
+        assert client.get(f"/api/pick/samples/{key}/image").content == clean_photo
+        assert client.get(f"/api/pick/samples/{key}/image?at_grip=true").content == grip_photo
+        samples.append(key)
+
+    publish(put_object((201, 154)))
+    preview = client.get("/api/pick/samples/preview").json()
+    assert preview["predicted"]["pose"] == [102, 93, 97, 88, 90, 110]
+    assert preview["predicted"]["above_pose"] == [102, 83, 87, 88, 90, 74]
+    assert client.post("/api/pick/start?samples=true").status_code == 409
+
+    serial.arm_capability = "ready"
+    for name in ROUTE_NAMES:
+        if name == "closed":
+            route = [77, 77, 100, 78, 90, 110]
+        else:
+            route = [77, 77, 100 if name.endswith("down") else 85, 78, 90, 74]
+        serial.read_pose.return_value = route
+        assert client.post(f"/api/pick/samples/route/{name}").status_code == 200
+    start = Mock()
+    monkeypatch.setattr(server.pick_controller, "start", start)
+    assert client.post("/api/pick/start?samples=true").status_code == 200
+    vision = start.call_args.args[0]
+    assert isinstance(vision, SamplePickVision)
+    sequence = vision.sequence(preview["target"], "BAC").split("|")
+    assert len(sequence) == 10 and sequence[0] == "102,83,87,88,90,74"
+    assert sequence[2] == "102,93,97,88,90,110"
+
+    publish(put_object((365, 235)))
+    assert client.get("/api/pick/samples/preview").status_code == 409
+    assert client.delete(f"/api/pick/samples/{samples[0]}").status_code == 200
+    assert client.get(f"/api/pick/samples/{samples[0]}/image").status_code == 404

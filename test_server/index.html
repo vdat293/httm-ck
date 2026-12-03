@@ -1,0 +1,880 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ESP32-S3 &amp; Dual USB Camera Test Console</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --green: #16a34a;
+      --green-hover: #15803d;
+      --red: #dc2626;
+      --red-hover: #b91c1c;
+      --blue: #2563eb;
+      --amber: #d97706;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 16px;
+    }
+    .header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 16px;
+      margin-bottom: 14px;
+    }
+    .title h1 { margin: 0; font-size: 18px; }
+    .title small { color: var(--muted); }
+    .badge {
+      display: inline-block;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: #334155;
+    }
+    .badge.ok { background: #14532d; color: #86efac; }
+    .badge.err { background: #7f1d1d; color: #fca5a5; }
+    .controls-bar {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+    .btn-mega {
+      border: none;
+      border-radius: 10px;
+      padding: 16px 20px;
+      font-size: 17px;
+      font-weight: 700;
+      color: white;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      transition: transform 0.08s, filter 0.15s;
+    }
+    .btn-mega:active { transform: scale(0.98); }
+    .btn-start { background: var(--green); box-shadow: 0 4px 14px rgba(22,163,74,0.35); }
+    .btn-start:hover { background: var(--green-hover); }
+    .btn-estop { background: var(--red); box-shadow: 0 4px 14px rgba(220,38,38,0.45); }
+    .btn-estop:hover { background: var(--red-hover); }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 14px;
+      margin-bottom: 14px;
+    }
+    @media (max-width: 960px) {
+      .grid-2, .controls-bar { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+    }
+    .card-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 10px;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .card-head h2 { margin: 0; font-size: 15px; }
+    .cam-preview {
+      position: relative;
+      aspect-ratio: 4 / 3;
+      overflow: hidden;
+      background: #020617;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+    }
+    .cam-img, .scan-overlay { position: absolute; inset: 0; width: 100%; height: 100%; }
+    .cam-img { object-fit: contain; }
+    .scan-overlay { pointer-events: none; }
+    .scan-panel { margin-top: 10px; }
+    .scan-status { margin: 0; color: var(--muted); font-size: 13px; }
+    .scan-status.success { color: #86efac; font-weight: 600; }
+    .scan-results { list-style: none; margin: 0; padding: 0; }
+    .scan-results li {
+      margin-top: 8px;
+      padding: 8px 10px;
+      background: #0f172a;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-size: 13px;
+    }
+    .scan-results code { display: block; margin-top: 4px; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .shipment-details { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 8px 0; }
+    .shipment-details dt { color: var(--muted); }
+    .shipment-details dd { margin: 0; overflow-wrap: anywhere; }
+    .scan-results summary { color: var(--muted); cursor: pointer; }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    button.sm, select, input {
+      background: #0f172a;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 13px;
+    }
+    button.sm { cursor: pointer; font-weight: 600; }
+    button.sm:hover { border-color: #64748b; }
+    button.primary { background: var(--blue); border-color: var(--blue); }
+    button.warn { background: var(--amber); border-color: var(--amber); }
+    button.danger { background: var(--red); border-color: var(--red); }
+    .log-box {
+      height: 290px;
+      overflow-y: auto;
+      background: #020617;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12.5px;
+      line-height: 1.45;
+    }
+    .log-line { white-space: pre-wrap; word-break: break-word; }
+    .dir-TX { color: #38bdf8; }
+    .dir-RX { color: #4ade80; }
+    .dir-ERR { color: #f87171; }
+    .dir-SYS { color: #fbbf24; }
+    .servo-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 10px;
+    }
+    .servo-item {
+      background: #0f172a;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+    }
+    .servo-item label {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+      margin-bottom: 4px;
+      color: var(--muted);
+    }
+    .servo-item input[type="range"] { width: 100%; padding: 0; }
+    .pick-status { margin: 0 0 10px; font-size: 14px; }
+    .pick-config { margin-top: 12px; }
+    .pick-config summary { cursor: pointer; color: var(--text); }
+    .pick-config p { font-size: 13px; color: var(--muted); line-height: 1.5; }
+    .pick-config .row { margin: 10px 0; }
+    .pick-config input[type="number"] { width: 8ch; }
+    .pick-frame { position: relative; max-width: 640px; }
+    .pick-frame img { display: block; width: 100%; border-radius: 8px; }
+    .pick-frame canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+    .pick-frame[data-marking="true"] canvas { cursor: crosshair; }
+    #pickNotice:empty { display: none; }
+    #pickNotice.error { color: #fca5a5; }
+    button:disabled { opacity: .55; cursor: default; }
+    .arm-controls { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 18px; }
+    .arm-controls h3 { font-size: 14px; margin: 0 0 8px; }
+    .arm-joint-row { display: grid; grid-template-columns: 5.1em 3.5em 5em 3.5em; gap: 6px; align-items: center; margin: 6px 0; }
+    .arm-joint-row output { text-align: center; color: var(--muted); font-variant-numeric: tabular-nums; }
+    .arm-jog-row { display: grid; grid-template-columns: 2.5ch 5em minmax(6em, 1fr) 5em; gap: 6px; align-items: center; max-width: 350px; margin: 6px 0; }
+    .arm-jog-row input, .arm-calibration input { width: 100%; min-width: 0; }
+    .arm-size-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
+    .arm-calibration label { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
+    .arm-table { overflow-x: auto; margin: 10px 0; }
+    .arm-table table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    .arm-table th, .arm-table td { padding: 4px; text-align: left; white-space: nowrap; }
+    .arm-table input { min-width: 5em; }
+    #armNotice { margin: 8px 0 0; }
+    #armNotice.error { color: #fca5a5; }
+    #sampleNotice.error { color: #fca5a5; }
+    #sampleNotice { margin: 8px 0; }
+    .sample-list { padding: 0; list-style: none; }
+    .sample-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 6px 0; }
+    .sample-list a { color: #93c5fd; font-size: 13px; }
+    .sample-list img { width: 56px; height: 38px; border-radius: 4px; object-fit: cover; }
+    @media (max-width: 650px) { .arm-controls { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div class="title">
+      <h1>ESP32-S3 &amp; Dual USB Camera Test Server <span class="badge">TEMP TEST</span></h1>
+      <small>Thư mục <code>test_server/</code> — AVFoundation 420v chạy song song 2 cam USB</small>
+    </div>
+    <div class="row">
+      <span id="connBadge" class="badge err">ESP32: Chưa kết nối</span>
+      <span id="beltBadge" class="badge">Băng tải: UNKNOWN</span>
+      <span id="irBadge" class="badge">IR 1: Chờ phản hồi UART</span>
+      <button data-pick-manual id="modeBtn" class="sm warn" onclick="toggleCamMode()">Chế độ Cam: Chung Hub USB</button>
+      <select id="portSelect"></select>
+      <button data-pick-manual class="sm primary" onclick="connectPort()">Kết nối</button>
+      <button class="sm" onclick="sendCmd('PING')">PING</button>
+    </div>
+  </div>
+
+  <!-- Nút BẬT & DỪNG KHẨN CẤP băng chuyền + cánh tay -->
+  <div class="controls-bar">
+    <button data-pick-manual data-camera-trial class="btn-mega btn-start" disabled>
+      ▶ CHẠY THỬ BĂNG CHUYỀN · DỪNG KHI VẬT VÀO TRỌN KHUNG
+    </button>
+    <button class="btn-mega btn-estop" onclick="systemEstop()">
+      🛑 DỪNG KHẨN CẤP (E-STOP)
+    </button>
+  </div>
+
+  <!-- 2 USB Cameras -->
+  <div class="grid-2">
+    <div class="card">
+      <div class="card-head">
+        <h2>Camera 1 <span id="cam0Fps" class="badge">-- FPS</span></h2>
+        <select data-pick-manual id="cam0Select" onchange="selectCam(0, this.value)" style="max-width:260px"></select>
+      </div>
+      <div class="cam-preview">
+        <img id="cam0Img" class="cam-img" src="/api/cam/0/stream" alt="Camera 1" />
+        <canvas id="cam0ScanOverlay" class="scan-overlay" aria-hidden="true"></canvas>
+        <canvas id="cam0ObjectOverlay" class="scan-overlay" aria-hidden="true"></canvas>
+      </div>
+      <div class="scan-panel" aria-label="Kết quả đọc mã Camera 1">
+        <p id="cam0ScanStatus" class="scan-status">Đang chờ khung hình để đọc QR hoặc mã vạch.</p>
+        <p id="cam0ObjectStatus" class="scan-status">Đang tìm vật thể trên băng chuyền.</p>
+        <ul id="cam0ScanResults" class="scan-results" aria-live="polite"></ul>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>Camera 2 <span id="cam1Fps" class="badge">-- FPS</span></h2>
+        <select data-pick-manual id="cam1Select" onchange="selectCam(1, this.value)" style="max-width:260px"></select>
+      </div>
+      <div class="cam-preview">
+        <img id="cam1Img" class="cam-img" src="/api/cam/1/stream" alt="Camera 2" />
+        <canvas id="cam1ScanOverlay" class="scan-overlay" aria-hidden="true"></canvas>
+      </div>
+      <div class="scan-panel" aria-label="Kết quả đọc mã Camera 2">
+        <p id="cam1ScanStatus" class="scan-status">Đang chờ khung hình để đọc QR hoặc mã vạch.</p>
+        <ul id="cam1ScanResults" class="scan-results" aria-live="polite"></ul>
+      </div>
+    </div>
+  </div>
+
+  <section class="card" style="margin-bottom:14px" aria-labelledby="sampleHeading">
+    <div class="card-head">
+      <h2 id="sampleHeading">Dạy gắp bằng điểm mẫu</h2>
+      <div class="row">
+        <button id="samplePreview" class="sm" disabled>Xem trước nội suy</button>
+        <button id="sampleRun" class="sm primary" disabled>Gắp theo điểm mẫu</button>
+      </div>
+    </div>
+    <p class="scan-status">Dừng băng chuyền. Chụp vật trước khi đưa kẹp vào ảnh. Căn kẹp bằng các thanh servo, rồi lưu điểm ngay tại vị trí gắp, trước khi nâng vật.</p>
+    <div class="row" style="margin-top:10px">
+      <a class="scan-status" href="#armTeaching">Căn kẹp bằng từng khớp ↓</a>
+      <button id="sampleCapture" class="sm" disabled>Chụp vật trước khi gắp</button>
+      <button id="sampleAbove" class="sm" disabled>Lưu tư thế phía trên</button>
+      <button id="sampleSave" class="sm primary" disabled>Lưu điểm gắp + ảnh</button>
+    </div>
+    <p id="sampleNotice" class="scan-status" aria-live="polite"></p>
+    <div id="sampleFrame" class="pick-frame" hidden>
+      <img id="sampleImage" alt="Ảnh Camera 1 dùng để dạy hoặc nội suy điểm gắp" />
+      <canvas id="sampleCanvas" aria-hidden="true"></canvas>
+    </div>
+    <details id="sampleRecords" class="pick-config">
+      <summary id="sampleCount">Điểm đã lưu</summary>
+      <ul id="sampleList" class="sample-list"></ul>
+    </details>
+    <details class="pick-config">
+      <summary>Tư thế trung chuyển và thả khay</summary>
+      <p>Để chạy tự động, lưu cả tư thế phía trên ở mỗi điểm mẫu và dạy các tư thế còn thiếu bên dưới. Để kẹp mở tại tư thế trung chuyển.</p>
+      <div class="row">
+        <select id="sampleRoute" aria-label="Tư thế trung chuyển và thả khay"></select>
+        <button id="sampleRouteSave" class="sm" disabled>Lưu tư thế hiện tại</button>
+        <span id="sampleRouteCount" class="scan-status"></span>
+      </div>
+    </details>
+  </section>
+
+  <section class="card" id="armTeaching" style="margin-bottom:14px" aria-labelledby="armHeading">
+    <div class="card-head">
+      <h2 id="armHeading">Căn vị trí cánh tay</h2>
+      <button class="sm" id="armRead" disabled>Đọc góc hiện tại</button>
+    </div>
+    <div class="arm-controls">
+      <div>
+        <h3>Nhích từng khớp</h3>
+        <p class="scan-status" id="armJointStatus">Đang kiểm tra kết nối ESP32.</p>
+        <div id="armJointJog"></div>
+        <div class="row">
+          <label for="armJointStep">Bước góc</label>
+          <select id="armJointStep"><option selected>2</option><option>5</option><option>10</option></select>
+          <span class="scan-status">độ</span>
+        </div>
+      </div>
+      <div>
+        <h3>Kẹp</h3>
+        <p id="armGripStatus" class="scan-status">Chờ đọc góc kẹp.</p>
+        <div class="row" style="margin:8px 0">
+          <button class="sm primary" data-grip="open" disabled>Mở kẹp</button>
+          <button class="sm primary" data-grip="close" disabled>Đóng kẹp</button>
+        </div>
+        <details class="pick-config">
+          <summary>Dạy độ mở và đóng</summary>
+          <p>Chỉnh kẹp từng 3° rồi lưu góc vừa thấy trên tay.</p>
+          <div class="row">
+            <button class="sm" data-grip="step" data-delta="-3" disabled>−3°</button>
+            <button class="sm" data-grip="step" data-delta="3" disabled>+3°</button>
+            <button class="sm" data-grip="save_open" disabled>Lưu góc mở</button>
+            <button class="sm" data-grip="save_closed" disabled>Lưu góc đóng</button>
+          </div>
+        </details>
+      </div>
+    </div>
+    <p id="armNotice" class="scan-status" aria-live="polite"></p>
+    <details class="pick-config" id="armXYZ">
+      <summary>Điều khiển XYZ (mm)</summary>
+      <p class="scan-status" id="armXYZStatus">Đang kiểm tra kết nối ESP32.</p>
+      <div id="armAxes"></div>
+      <div class="row">
+        <label for="armStep">Bước XYZ</label>
+        <select id="armStep"><option>2</option><option selected>5</option><option>10</option><option>20</option></select>
+        <span class="scan-status">mm</span>
+        <button class="sm primary" id="armMove" disabled>Di chuyển tới XYZ</button>
+      </div>
+    </details>
+    <details class="pick-config arm-calibration" id="armCalibration">
+      <summary>Hiệu chuẩn tay một lần để dùng XYZ</summary>
+      <p>Gốc X/Y ở tâm trục đế, Z = 0 trên mặt bàn. X hướng về mốc bạn chọn làm 0° của đế, Y quay 90° ngược chiều kim đồng hồ khi nhìn từ trên, Z hướng lên.</p>
+      <form id="armGeometry">
+        <div class="arm-size-fields" id="armSizes"></div>
+        <p>Ở tư thế hiện tại, đọc góc ESP32 rồi nhập góc vật lý đã đo và khoảng góc servo an toàn cho từng khớp. Góc vai tính từ phương ngang, góc khuỷu và cổ tay tính tương đối với khâu trước. Chọn chiều theo phản ứng của khớp khi tăng góc servo.</p>
+        <button class="sm" type="button" id="armReadReference" disabled>Lấy góc servo hiện tại làm mốc</button>
+        <div class="arm-table">
+          <table>
+            <thead><tr><th>Khớp</th><th>Servo tại mốc (°)</th><th>Góc vật lý (°)</th><th>Chiều</th><th>Min servo (°)</th><th>Max servo (°)</th></tr></thead>
+            <tbody id="armJoints"></tbody>
+          </table>
+        </div>
+        <button class="sm primary" type="submit" id="armSave" disabled>Lưu hiệu chuẩn XYZ</button>
+      </form>
+    </details>
+  </section>
+
+  <section class="card" style="margin-bottom:14px" aria-labelledby="pickHeading">
+    <div class="card-head">
+      <h2 id="pickHeading">Định vị và gắp tự động</h2>
+      <div class="row">
+        <button id="pickPreview" class="sm">Xem thử định vị</button>
+        <button id="pickStart" class="sm primary">Bật gắp tự động</button>
+      </div>
+    </div>
+    <p id="pickStatus" class="pick-status" aria-live="polite">Đang chờ trạng thái.</p>
+    <details class="pick-config" id="pickConfig">
+      <summary>Hiệu chuẩn Camera 1 và dạy tư thế gắp</summary>
+      <p>Dừng băng chuyền. Chụp nền trống khi đã đưa tay và vật ra khỏi khung hình.
+        Đánh dấu bốn góc vùng gắp trên cùng độ cao với tâm gắp của vật. Chọn góc gốc (0, 0),
+        tiếp theo là điểm theo trục X, góc đối diện, rồi điểm theo trục Y.</p>
+      <div class="row">
+        <button id="pickBackground" class="sm">Chụp nền trống</button>
+        <button id="pickMark" class="sm">Chụp ảnh chọn 4 góc</button>
+        <label>Rộng X <input id="pickWidth" type="number" min="1" step="any" aria-label="Chiều rộng X (mm)" /> mm</label>
+        <label>Sâu Y <input id="pickDepth" type="number" min="1" step="any" aria-label="Chiều sâu Y (mm)" /> mm</label>
+        <label><input id="pickLight" type="checkbox" /> Lấy tâm mặt nắp sáng (tùy chọn)</label>
+      </div>
+      <p>Dùng bảng XYZ hoặc thanh servo để dạy từng tư thế. Dạy điểm trung chuyển với kẹp mở.
+        Khi bật tự động, đưa tay về đúng điểm trung chuyển đã lưu.</p>
+      <div class="row">
+        <select id="pickPoseName" aria-label="Tư thế servo"></select>
+        <button id="pickTeach" class="sm">Lưu góc servo hiện tại</button>
+        <span id="pickPoseStatus" class="scan-status"></span>
+        <button id="pickSave" class="sm primary">Lưu hiệu chuẩn và tư thế</button>
+      </div>
+    </details>
+    <p id="pickNotice" class="scan-status" aria-live="polite"></p>
+    <div id="pickFrame" class="pick-frame" hidden>
+      <img id="pickImage" alt="Ảnh tĩnh Camera 1 dùng để hiệu chuẩn và xem kết quả" />
+      <canvas id="pickCanvas" aria-label="Bốn mốc vùng gắp và tâm vật"></canvas>
+    </div>
+  </section>
+
+  <!-- Logs + Quick Hardware Controls -->
+  <div class="grid-2">
+    <div class="card">
+      <div class="card-head">
+        <h2>Log ESP32-S3 (UART 115200)</h2>
+        <div class="row">
+          <button class="sm" onclick="sendCmd('SENSOR:STATUS')">Đọc trạng thái IR</button>
+          <button class="sm" onclick="clearLogs()">Xóa màn hình log</button>
+        </div>
+      </div>
+      <div id="logBox" class="log-box"></div>
+      <div class="row" style="margin-top:10px">
+        <input id="cmdInput" type="text" placeholder="Nhập lệnh UART (vd: PING, GETPOS, BELT:STATUS)..." style="flex:1"
+               onkeydown="if(event.key==='Enter') sendCustomCmd()" />
+        <button class="sm primary" onclick="sendCustomCmd()">Gửi lệnh</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>Điều khiển nhanh Băng chuyền &amp; Cánh tay</h2>
+      </div>
+      <div class="row" style="margin-bottom:10px">
+        <button class="sm primary" data-pick-manual data-camera-trial disabled>Chạy băng chuyền theo camera</button>
+        <button class="sm danger" onclick="systemEstop()">Dừng hệ thống</button>
+        <button class="sm" data-pick-manual onclick="post('/api/belt/dir/FWD')">Chiều FWD</button>
+        <button class="sm" data-pick-manual onclick="post('/api/belt/dir/REV')">Chiều REV</button>
+        <button class="sm warn" data-pick-manual onclick="post('/api/arm/home')">Cánh tay về HOME</button>
+      </div>
+      <div class="row" style="margin-bottom:12px">
+        <span style="font-size:13px;color:var(--muted)">Tốc độ băng tải:</span>
+        <input data-pick-manual id="speedSlider" type="range" min="0" max="100" value="75"
+               oninput="document.getElementById('speedVal').innerText=this.value+'%'"
+               onchange="setBeltSpeed(this.value)" style="flex:1" />
+        <span id="speedVal" style="width:40px;font-size:13px">75%</span>
+      </div>
+      <div class="servo-grid" id="servoGrid"></div>
+    </div>
+  </div>
+
+  <script defer src="/pick.js"></script>
+  <script defer src="/arm.js"></script>
+  <script defer src="/samples.js"></script>
+  <script>
+    const servoNames = [
+      "0: Base",
+      "1: Shoulder (35kg)",
+      "2: Elbow",
+      "3: Wrist",
+      "4: Tool Rotate",
+      "5: Gripper"
+    ];
+    const defaultAngles = [77, 77, 100, 78, 90, 90];
+
+    const servoGrid = document.getElementById("servoGrid");
+    servoNames.forEach((name, idx) => {
+      const div = document.createElement("div");
+      div.className = "servo-item";
+      div.innerHTML = `
+        <label><span>${name}</span><strong id="sval-${idx}">${defaultAngles[idx]}°</strong></label>
+        <input data-pick-manual id="srange-${idx}" type="range" min="0" max="180" value="${defaultAngles[idx]}"
+               oninput="document.getElementById('sval-${idx}').innerText=this.value+'°'"
+               onchange="setServo(${idx}, this.value)" />
+      `;
+      servoGrid.appendChild(div);
+    });
+
+    async function post(url, body = null) {
+      const opts = { method: "POST", headers: { "Content-Type": "application/json" } };
+      if (body) opts.body = JSON.stringify(body);
+      const res = await fetch(url, opts);
+      return res.json();
+    }
+
+    async function systemEstop() {
+      try {
+        const result = await post("/api/system/estop");
+        if (!result.ok) window.alert(result.detail || "Không gửi được lệnh dừng đến ESP32.");
+      } catch {
+        window.alert("Mất kết nối với máy chủ khi gửi lệnh dừng.");
+      }
+      syncCameras();
+    }
+    function sendCmd(command) { post("/api/serial/command", { command }); }
+    function setBeltSpeed(val) { post("/api/belt/speed", { speed_pct: Number(val) }); }
+    function setServo(id, angle) { post("/api/arm/servo", { servo_id: id, angle: Number(angle) }); }
+
+    function sendCustomCmd() {
+      const inp = document.getElementById("cmdInput");
+      if (!inp.value.trim()) return;
+      sendCmd(inp.value.trim());
+      inp.value = "";
+    }
+
+    function connectPort() {
+      const port = document.getElementById("portSelect").value;
+      post("/api/serial/connect", { port });
+    }
+
+    const scans = [{}, {}];
+    const SCAN_INTERVAL = 125;
+    const SCAN_IDLE_INTERVAL = 750;
+    const SCAN_MISS_GRACE = 250;
+
+    function setScanStatus(slot, message, success = false) {
+      const element = document.getElementById(`cam${slot}ScanStatus`);
+      if (element.textContent !== message) element.textContent = message;
+      element.classList.toggle("success", success);
+      if (!success && scans[slot].overlay) {
+        scans[slot].overlay = null;
+        drawScanOverlay(slot);
+      }
+    }
+
+    function addScanCorners(path, points) {
+      const [a, b, c, d] = points;
+      const dx = ((b[0] + c[0]) - (a[0] + d[0])) / 2;
+      const dy = ((b[1] + c[1]) - (a[1] + d[1])) / 2;
+      const length = Math.hypot(dx, dy);
+      if (length < 1) return;
+
+      // Some linear codes are localized to a single scanline.
+      const height = Math.max(Math.hypot(a[0] - d[0], a[1] - d[1]), Math.hypot(b[0] - c[0], b[1] - c[1]));
+      const pad = Math.max((18 - height) / 2, 0);
+      const corners = points.map(([x, y], index) => {
+        const offset = index < 2 ? -pad : pad;
+        return [x - dy * offset / length, y + dx * offset / length];
+      });
+      corners.forEach(([x, y], index) => {
+        const [px, py] = corners[(index + 3) % 4];
+        const [nx, ny] = corners[(index + 1) % 4];
+        const prevLength = Math.hypot(px - x, py - y);
+        const nextLength = Math.hypot(nx - x, ny - y);
+        const arm = Math.min(20, prevLength / 3, nextLength / 3);
+        if (arm < 1) return;
+        const endX = x + (nx - x) * arm / nextLength;
+        const endY = y + (ny - y) * arm / nextLength;
+        path.moveTo(x + (px - x) * arm / prevLength, y + (py - y) * arm / prevLength);
+        path.arcTo(x, y, endX, endY, Math.min(5, arm / 2));
+        path.lineTo(endX, endY);
+      });
+    }
+
+    function drawScanOverlay(slot) {
+      const canvas = document.getElementById(`cam${slot}ScanOverlay`);
+      const { width, height } = canvas.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      const pixelsWide = Math.round(width * dpr);
+      const pixelsHigh = Math.round(height * dpr);
+      if (canvas.width !== pixelsWide) canvas.width = pixelsWide;
+      if (canvas.height !== pixelsHigh) canvas.height = pixelsHigh;
+      const ctx = canvas.getContext("2d");
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, width, height);
+
+      const overlay = scans[slot].overlay;
+      if (!overlay?.frame_size || !width || !height) return;
+      const [frameWidth, frameHeight] = overlay.frame_size;
+      const scale = Math.min(width / frameWidth, height / frameHeight);
+      const left = (width - frameWidth * scale) / 2;
+      const top = (height - frameHeight * scale) / 2;
+      const path = new Path2D();
+      for (const { bbox } of overlay.codes) {
+        if (bbox?.length !== 4) continue;
+        addScanCorners(path, bbox.map(([x, y]) => [left + x * scale, top + y * scale]));
+      }
+      ctx.lineCap = "round";
+      ctx.lineWidth = 6;
+      ctx.strokeStyle = "rgba(2, 6, 23, .85)";
+      ctx.stroke(path);
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = "#4ade80";
+      ctx.stroke(path);
+    }
+
+    function renderCodes(slot, codes) {
+      const list = document.getElementById(`cam${slot}ScanResults`);
+      list.replaceChildren(...codes.map(code => {
+        const item = document.createElement("li");
+        const label = document.createElement("strong");
+        const details = [code.symbology || code.type, code.zone];
+        const shipment = code.shipment || {};
+        const fields = [
+          ["Người gửi", shipment.sender_name],
+          ["Shop", shipment.shop],
+          ["Người nhận", shipment.recipient_name],
+          ["Địa chỉ giao", shipment.address],
+          ["Tỉnh/thành nhận", shipment.province],
+          ["Khối lượng", shipment.weight_g ? `${shipment.weight_g} g` : ""],
+        ].filter(([, value]) => value);
+        if (code.tracking_code && (fields.length || code.tracking_code !== code.payload)) {
+          details.push(code.tracking_code);
+        }
+        label.textContent = details.join(" · ");
+        const payload = document.createElement("code");
+        payload.textContent = code.payload;
+        item.append(label);
+        if (fields.length) {
+          const list = document.createElement("dl");
+          list.className = "shipment-details";
+          for (const [name, value] of fields) {
+            const term = document.createElement("dt");
+            const definition = document.createElement("dd");
+            term.textContent = name;
+            definition.textContent = value;
+            list.append(term, definition);
+          }
+          const raw = document.createElement("details");
+          const summary = document.createElement("summary");
+          summary.textContent = "Nội dung mã";
+          raw.append(summary, payload);
+          item.append(list, raw);
+        } else {
+          item.append(payload);
+        }
+        return item;
+      }));
+    }
+
+    function showScanMiss(slot, state) {
+      if (state.overlay && performance.now() - state.lastReadAt < SCAN_MISS_GRACE) return;
+      setScanStatus(slot, state.signature ? "Đang tìm mã · Kết quả gần nhất" : "Đưa QR hoặc mã vạch vào khung hình.");
+    }
+
+    function stabilizeCorners(previous, current) {
+      if (!previous?.frame_size || !current.frame_size ||
+          previous.frame_size.some((size, index) => size !== current.frame_size[index])) return current;
+
+      const maxDrift = current.frame_size[0] / 100;
+      const codes = current.codes.map((code, index) => {
+        const last = previous.codes[index];
+        if (!last || last.payload !== code.payload || last.symbology !== code.symbology ||
+            code.bbox?.length !== 4 || last.bbox?.length !== 4) return code;
+        const drifted = code.bbox.some(([x, y], corner) => {
+          const [lastX, lastY] = last.bbox[corner];
+          return Math.hypot(x - lastX, y - lastY) > maxDrift;
+        });
+        if (drifted) return code;
+        const bbox = code.bbox.map((point, corner) =>
+          point.map((value, axis) => value * 0.7 + last.bbox[corner][axis] * 0.3)
+        );
+        return { ...code, bbox };
+      });
+      return { ...current, codes };
+    }
+
+    async function scanCam(slot) {
+      const state = scans[slot];
+      if (state.pending || document.hidden || performance.now() < (state.retryAt ?? 0)) return;
+      state.pending = true;
+      try {
+        const query = state.frameTime ? `?after=${state.frameTime}` : "";
+        const response = await fetch(`/api/cam/${slot}/scan${query}`, { cache: "no-store" });
+        if (scans[slot] !== state) return;
+        if (!response.ok) {
+          state.retryAt = performance.now() + SCAN_IDLE_INTERVAL;
+          const message = response.status === 404
+            ? "API quét chưa được nạp. Hãy khởi động lại test server."
+            : `API quét trả lỗi HTTP ${response.status}.`;
+          setScanStatus(slot, message);
+          return;
+        }
+        const data = await response.json();
+        if (scans[slot] !== state) return;
+        if (data.status === "unchanged") {
+          if (state.missing) showScanMiss(slot, state);
+          return;
+        }
+        if (data.status === "offline") {
+          state.retryAt = performance.now() + SCAN_IDLE_INTERVAL;
+          setScanStatus(slot, state.signature ? "Camera chưa có khung hình · Kết quả gần nhất" : "Camera chưa có khung hình.");
+          return;
+        }
+
+        state.frameTime = data.frame_time;
+        state.missing = data.codes.length === 0;
+        if (state.missing) {
+          showScanMiss(slot, state);
+          return;
+        }
+
+        state.lastReadAt = performance.now();
+        const signature = JSON.stringify(data.codes, (key, value) => key === "bbox" ? undefined : value);
+        if (state.signature !== signature) {
+          renderCodes(slot, data.codes);
+          state.signature = signature;
+        }
+        state.overlay = stabilizeCorners(state.overlay, data);
+        drawScanOverlay(slot);
+        setScanStatus(slot, `✓ Đã đọc ${data.codes.length} mã`, true);
+      } catch (error) {
+        state.retryAt = performance.now() + SCAN_IDLE_INTERVAL;
+        if (scans[slot] === state) setScanStatus(slot, "Không nhận được phản hồi hợp lệ từ API quét.");
+      } finally {
+        state.pending = false;
+      }
+    }
+
+    async function selectCam(slot, uid) {
+      const state = { pending: true };
+      scans[slot] = state;
+      renderCodes(slot, []);
+      drawScanOverlay(slot);
+      setScanStatus(slot, "Đang chuyển camera…");
+      try {
+        await post(`/api/cam/${slot}/select`, { uid });
+        if (scans[slot] === state) {
+          const img = document.getElementById(`cam${slot}Img`);
+          img.src = `/api/cam/${slot}/stream?t=${Date.now()}`;
+        }
+      } catch (error) {
+        if (scans[slot] === state) setScanStatus(slot, "Lỗi khi chuyển camera.");
+      } finally {
+        state.pending = false;
+      }
+    }
+
+    const logBox = document.getElementById("logBox");
+    function appendLog(entry) {
+      const div = document.createElement("div");
+      div.className = `log-line dir-${entry.dir}`;
+      div.textContent = `[${entry.ts}] [${entry.dir}] ${entry.msg}`;
+      logBox.appendChild(div);
+      while (logBox.children.length > 300) logBox.removeChild(logBox.firstChild);
+      logBox.scrollTop = logBox.scrollHeight;
+    }
+
+    function clearLogs() { logBox.innerHTML = ""; }
+
+    function updateStatus(st) {
+      if (!st) return;
+      const conn = document.getElementById("connBadge");
+      conn.textContent = st.uart_live ? `UART: ${st.port}`
+        : st.connected ? "UART: Đã mở cổng · chờ ESP32" : "UART: Mất kết nối";
+      conn.className = "badge " + (st.uart_live ? "ok" : "err");
+
+      const belt = document.getElementById("beltBadge");
+      belt.textContent = st.uart_live ? `Băng tải: ${st.belt_state} (${st.belt_rpm} RPM)` : "Băng tải: Chưa có dữ liệu mới";
+      if (st.uart_live && st.belt_stalled) belt.textContent += " · BELT_STALL";
+      belt.className = "badge " + (st.belt_stalled ? "err" : st.belt_state === "RUNNING" ? "ok" : "");
+
+      const ir = document.getElementById("irBadge");
+      const input = st.sensor_input || {};
+      const fresh = st.uart_live && input.status === "ready" && Date.now() / 1000 - input.at < 5;
+      ir.textContent = !st.uart_live ? "IR 1: Chưa có dữ liệu mới"
+        : input.status === "unsupported" ? "IR 1: Firmware chưa hỗ trợ đọc chân"
+        : fresh ? `IR 1 GPIO ${input.gpio}: ${input.level} · ${input.active ? "Có vật" : "Trống"}`
+        : "IR 1: Chờ phản hồi SENSOR:STATUS";
+      ir.className = "badge " + (fresh && input.active ? "ok" : input.status === "unsupported" ? "err" : "");
+      ir.title = st.last_ir_event
+        ? `Sự kiện IR gần nhất: ${st.last_ir_event.blocked ? "BLOCK" : "CLEAR"}, ${new Date(st.last_ir_event.at * 1000).toLocaleTimeString("vi-VN")}`
+        : "Chưa nhận sự kiện IR kể từ khi mở cổng.";
+
+      const sel = document.getElementById("portSelect");
+      const current = sel.value || st.port;
+      if (st.available_ports && st.available_ports.length > 0) {
+        const existing = Array.from(sel.options).map(o => o.value);
+        if (JSON.stringify(existing) !== JSON.stringify(st.available_ports)) {
+          sel.innerHTML = "";
+          st.available_ports.forEach(p => {
+            const opt = document.createElement("option");
+            opt.value = p;
+            opt.textContent = p;
+            if (p === current) opt.selected = true;
+            sel.appendChild(opt);
+          });
+        }
+      }
+      if (st.servo_angles && st.servo_angles.length === 6) {
+        st.servo_angles.forEach((a, i) => {
+          const r = document.getElementById(`srange-${i}`);
+          const v = document.getElementById(`sval-${i}`);
+          if (r && document.activeElement !== r) {
+            r.value = a;
+            v.innerText = a + "°";
+          }
+        });
+      }
+    }
+
+    let camParallelMode = false;
+    async function toggleCamMode() {
+      camParallelMode = !camParallelMode;
+      await post("/api/cam/mode", { parallel: camParallelMode });
+      syncCameras();
+    }
+
+    async function syncCameras() {
+      try {
+        const res = await fetch("/api/status");
+        const data = await res.json();
+        updateStatus(data.serial);
+        window.updatePickStatus?.(data.pick);
+        window.updateArmHardware?.(data.serial, data.pick);
+        window.updateSampleHardware?.(data.serial, data.pick);
+        camParallelMode = !!data.cam_parallel_mode;
+        const mbtn = document.getElementById("modeBtn");
+        if (mbtn) {
+          mbtn.textContent = camParallelMode ? "Chế độ Cam: Song song (2 cổng USB)" : "Chế độ Cam: Luân phiên (Chung Hub)";
+          mbtn.className = "sm " + (camParallelMode ? "primary" : "warn");
+        }
+        const list = data.available_cameras || [];
+        [0, 1].forEach(slot => {
+          const info = data.cameras[String(slot)];
+          const badge = document.getElementById(`cam${slot}Fps`);
+          if (info && info.active) {
+            badge.textContent = `${info.fps} FPS`;
+            badge.className = "badge ok";
+          } else {
+            badge.textContent = "OFFLINE";
+            badge.className = "badge err";
+          }
+          const sel = document.getElementById(`cam${slot}Select`);
+          if (list.length > 0 && sel.options.length !== list.length + 1) {
+            sel.innerHTML = "";
+            const offOpt = document.createElement("option");
+            offOpt.value = "";
+            offOpt.textContent = "-- Tắt (Off) --";
+            if (info && info.uid === "") offOpt.selected = true;
+            sel.appendChild(offOpt);
+            list.forEach(c => {
+              const opt = document.createElement("option");
+              opt.value = c.uid;
+              const tag = c.is_usb ? "[USB]" : "[Mac]";
+              opt.textContent = `${tag} ${c.name} (${c.uid.slice(-6)})`;
+              if (info && info.uid === c.uid) opt.selected = true;
+              sel.appendChild(opt);
+            });
+          } else if (info && sel.value !== info.uid && document.activeElement !== sel) {
+            sel.value = info.uid;
+          }
+        });
+      } catch (e) {}
+    }
+
+    function connectWS() {
+      const proto = location.protocol === "https:" ? "wss" : "ws";
+      const ws = new WebSocket(`${proto}://${location.host}/ws/logs`);
+      ws.onmessage = (ev) => {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === "init") {
+          logBox.innerHTML = "";
+          (msg.logs || []).forEach(appendLog);
+          updateStatus(msg.status);
+          const now = Date.now();
+          document.getElementById("cam0Img").src = `/api/cam/0/stream?t=${now}`;
+          document.getElementById("cam1Img").src = `/api/cam/1/stream?t=${now}`;
+          syncCameras();
+        } else if (msg.type === "log") {
+          appendLog(msg.data);
+          updateStatus(msg.status);
+        }
+      };
+      ws.onclose = () => setTimeout(connectWS, 1500);
+    }
+
+    connectWS();
+    syncCameras();
+    [0, 1].forEach(slot => {
+      const overlay = document.getElementById(`cam${slot}ScanOverlay`);
+      new ResizeObserver(() => drawScanOverlay(slot)).observe(overlay);
+    });
+    setInterval(syncCameras, 2000);
+    setInterval(() => [0, 1].forEach(scanCam), SCAN_INTERVAL);
+  </script>
+</body>
+</html>

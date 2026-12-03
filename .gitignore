@@ -13,8 +13,12 @@ backend/storage/snapshots/*
 # AI datasets & large model weights
 ai_training/dataset/images/train/*
 ai_training/dataset/images/val/*
+ai_training/dataset/images/test/*
 ai_training/dataset/labels/train/*
 ai_training/dataset/labels/val/*
+ai_training/dataset/labels/test/*
+ai_training/dataset/decoder_fixtures/
+ai_training/dataset/synthetic_codes.json
 ai_training/weights/*.pt
 ai_training/weights/*.onnx
 runs/
@@ -31,3 +35,9 @@ build/
 .DS_Store
 .vscode/
 .idea/
+
+# Local camera and servo teaching data
+test_server/pick_setup.json
+test_server/belt_background.json
+test_server/arm_setup.json
+test_server/pick_samples.sqlite3*

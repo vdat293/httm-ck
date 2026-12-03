@@ -1,7 +1,7 @@
 """Cấu hình chung cho hệ thống phân loại bưu kiện thông minh."""
 
 from pathlib import Path
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 BASE_DIR = Path(__file__).resolve().parents[2]
@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     serial_port: str = "/dev/cu.usbserial-0001"
     serial_baudrate: int = 115200
     serial_timeout: float = 1.0
+    esp32_mock_mode: bool = True  # Bật giả lập mặc định khi chưa cắm mạch ESP32
 
     # Camera & AI Models
     camera_index: int = 0
@@ -29,8 +30,7 @@ class Settings(BaseSettings):
     # Danh sách khu vực hợp lệ
     valid_zones: tuple[str, ...] = ("BAC", "TRUNG", "NAM", "ERROR")
 
-    class Config:
-        env_file = ".env"
+    model_config = SettingsConfigDict(env_file=".env")
 
 
 settings = Settings()
