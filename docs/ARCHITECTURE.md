@@ -45,7 +45,8 @@ flowchart LR
 
 | Thiết bị | Chân / Giao tiếp | Ghi chú |
 | :--- | :--- | :--- |
-| **PCA9685** (6 Servo Robot Arm) | I2C `0x40`, `SDA = GPIO 8`, `SCL = GPIO 9` | 50 Hz; 6 kênh: `0:Base`, `1:Shoulder (TD-8135MG 35kg)`, `2:Elbow`, `3:Wrist`, `4:Tool Rotate`, `5:Gripper` |
+| **PCA9685** (5 Servo Robot Arm) | I2C `0x40`, `SDA = GPIO 10`, `SCL = GPIO 11` | 50 Hz; 5 kênh: `0:Base`, `1:Shoulder (TD-8135MG 35kg)`, `2:Elbow`, `3:Wrist`, `4:Tool Rotate` |
+| **Servo kẹp (S5 Gripper)** | `GPIO 7` (LEDC 50 Hz, 14-bit) | Xuất xung trực tiếp từ ESP32-S3 (`470..2400 µs`) |
 | **BTS7960** (Cầu H băng tải) | `RPWM = GPIO 2`, `LPWM = GPIO 4` | PWM 5 kHz, 8-bit (`0..255`); `R_EN/L_EN` nối 5V |
 | **Encoder JGB37-545** | `ENC_A = GPIO 5`, `ENC_B = GPIO 6` | Hall sensor, `330 PPR` (11 PPR × 1:30 gearbox), dùng PCNT + PID |
 | **Cảm biến tiệm cận LM393** | `GPIO 19` | Active-LOW (`LOW` = có bưu kiện, debounce 80 ms) |

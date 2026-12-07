@@ -17,8 +17,10 @@ ai_training/dataset/images/test/*
 ai_training/dataset/labels/train/*
 ai_training/dataset/labels/val/*
 ai_training/dataset/labels/test/*
+ai_training/dataset/labels/*.cache
 ai_training/dataset/decoder_fixtures/
 ai_training/dataset/synthetic_codes.json
+ai_training/real_captures/
 ai_training/weights/*.pt
 ai_training/weights/*.onnx
 runs/

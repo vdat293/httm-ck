@@ -7,8 +7,9 @@ Thư mục này chứa firmware chính thức và file tham chiếu phần cứn
 - `reference/robot_teaching_web.ino`: File `.ino` mẫu gốc giữ nguyên để đối chiếu sơ đồ chân dây và cấu hình thiết bị.
 
 ## Tóm tắt kết nối phần cứng
-- **PCA9685 (I2C `0x40`):** `SDA = GPIO 8`, `SCL = GPIO 9` → 6 servo:
-  - `0: Base`, `1: Shoulder (TD-8135MG 35kg, giới hạn xung 1000..2000 µs)`, `2: Elbow`, `3: Wrist`, `4: Tool Rotate`, `5: Gripper`.
+- **PCA9685 (I2C `0x40`):** `SDA = GPIO 10`, `SCL = GPIO 11` → 5 servo cánh tay (`0..4`):
+  - `0: Base`, `1: Shoulder (TD-8135MG 35kg, giới hạn xung 1000..2000 µs)`, `2: Elbow`, `3: Wrist`, `4: Tool Rotate`.
+- **Servo kẹp (ID `5: Gripper`):** xuất PWM trực tiếp trên **`GPIO 7`** của ESP32-S3 (LEDC 50 Hz, 14-bit, `470..2400 µs`).
 - **BTS7960 (Động cơ băng tải JGB37-545):** `RPWM = GPIO 2`, `LPWM = GPIO 4` (`R_EN/L_EN = 5V`, PWM 5 kHz 8-bit).
 - **Hall Encoder (330 PPR):** `ENC_A = GPIO 5`, `ENC_B = GPIO 6` (PCNT 4x quadrature + PID).
 - **Cảm biến tiệm cận LM393:** tín hiệu số `DO` vào `GPIO 19` khi dùng cổng USB-to-UART, hoặc `GPIO 18` khi bật USB CDC native (Active-LOW, debounce 80 ms). Dùng chung GND và bảo đảm chân DO tương thích mức 3,3 V.

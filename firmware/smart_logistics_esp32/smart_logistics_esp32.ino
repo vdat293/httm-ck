@@ -3,13 +3,14 @@
  * Firmware chính thức cho Hệ thống Phân loại Bưu kiện Thông minh (ESP32-S3)
  *
  * Phần cứng (tham chiếu từ firmware/reference/robot_teaching_web.ino):
- *   - PCA9685 @ 0x40 (I2C: SDA=GPIO 10, SCL=GPIO 11) -> 6 servo cánh tay robot 6 DOF
+ *   - PCA9685 @ 0x40 (I2C: SDA=GPIO 10, SCL=GPIO 11) -> 5 servo cánh tay (ID 0..4):
  *       ID 0: Base
  *       ID 1: Shoulder (TD-8135MG 35kg, giới hạn xung an toàn 1000..2000 us)
  *       ID 2: Elbow
  *       ID 3: Wrist
  *       ID 4: Tool Rotate (nhận góc xoay OBB từ Camera/YOLO)
- *       ID 5: Gripper
+ *   - Servo kẹp trực tiếp trên ESP32-S3 (LEDC 50 Hz, 14-bit):
+ *       ID 5: Gripper -> GPIO 7
  *   - BTS7960 (H-bridge, PWM 5 kHz, 8-bit) điều khiển động cơ băng tải JGB37-545:
  *       RPWM -> GPIO 2 (FWD), LPWM -> GPIO 4 (REV), R_EN/L_EN -> 5V
  *   - Encoder Hall JGB37-545 (11 PPR * 1:30 = 330 PPR):
@@ -34,9 +35,15 @@
 #include "driver/pcnt.h"
 
 // ==================== 1. CẤU HÌNH PHẦN CỨNG ====================
-#define SDA_PIN           10
-#define SCL_PIN           11
-#define PCA_ADDR          0x40
+#define SDA_PIN              10
+#define SCL_PIN              11
+#define PCA_ADDR             0x40
+
+// Servo S5 (Gripper) đấu trực tiếp trên GPIO 7 của ESP32-S3 (LEDC 50 Hz, 14-bit)
+#define GRIPPER_ID           5
+#define GRIPPER_PWM_PIN      7
+#define GRIPPER_PWM_RES_BITS 14
+#define GRIPPER_PWM_MAX_DUTY ((1UL << GRIPPER_PWM_RES_BITS) - 1UL)
 
 // BTS7960 (Arduino ESP32 core 3.x pin-based LEDC API)
 #define BTS_RPWM_PIN      2
@@ -84,6 +91,7 @@ const size_t MAX_UART_LINE = 800;
 
 Adafruit_PWMServoDriver pwm = Adafruit_PWMServoDriver(PCA_ADDR);
 bool pwmConfigured = false;
+bool gripperPwmReady = false;
 bool pwmWriteFailed = false;
 bool pwmBusReady = false;
 
@@ -205,13 +213,35 @@ void sendPosCurrent(const char *prefix = "POS_CURRENT:") {
 }
 
 // ==================== 5. ĐIỀU KHIỂN SERVO (S-CURVE) ====================
-uint16_t angleToPulse(int angle, uint8_t servoId) {
+uint32_t angleToPulseUs(int angle, uint8_t servoId) {
   angle = constrain(angle, 0, 180);
   const int minUs = (servoId == SERVO35_ID) ? SERVO35_MIN_US : USMIN;
   const int maxUs = (servoId == SERVO35_ID) ? SERVO35_MAX_US : USMAX;
-  const uint32_t pulseUs = map(angle, 0, 180, minUs, maxUs);
+  return (uint32_t)map(angle, 0, 180, minUs, maxUs);
+}
+
+uint16_t angleToPulse(int angle, uint8_t servoId) {
+  const uint32_t pulseUs = angleToPulseUs(angle, servoId);
   const float periodUs = 1000000.0f / SERVO_FREQ;
   return (uint16_t)roundf(pulseUs * 4096.0f / periodUs);
+}
+
+uint32_t angleToGripperDuty(int angle) {
+  const uint32_t pulseUs = angleToPulseUs(angle, GRIPPER_ID);
+  const float periodUs = 1000000.0f / SERVO_FREQ;
+  const float ticks = (float)(1UL << GRIPPER_PWM_RES_BITS);
+  return constrain((uint32_t)roundf(pulseUs * ticks / periodUs), 0UL, GRIPPER_PWM_MAX_DUTY);
+}
+
+void setupGripperPWM() {
+  gripperPwmReady = ledcAttach(GRIPPER_PWM_PIN, SERVO_FREQ, GRIPPER_PWM_RES_BITS);
+  if (gripperPwmReady) {
+    ledcWrite(GRIPPER_PWM_PIN, angleToGripperDuty(homeAngles[GRIPPER_ID]));
+  }
+}
+
+inline bool armPwmReady() {
+  return pwmConfigured && gripperPwmReady;
 }
 
 inline float sCurve(float t) {
@@ -220,6 +250,17 @@ inline float sCurve(float t) {
 
 bool writeServoPosition(uint8_t servoNum, float position) {
   uint16_t angle = (uint16_t)(position + 0.5f);
+  if (servoNum == GRIPPER_ID) {
+    if (!gripperPwmReady || !ledcWrite(GRIPPER_PWM_PIN, angleToGripperDuty(angle))) {
+      pwmWriteFailed = true;
+      errorMsg("ARM_PWM_WRITE");
+      return false;
+    }
+    pwmWriteFailed = false;
+    actualAngles[servoNum] = position;
+    currentAngles[servoNum] = angle;
+    return true;
+  }
   if (!pwmConfigured || pwm.setPWM(pcaChannel[servoNum], 0, angleToPulse(angle, servoNum)) != 0) {
     pwmWriteFailed = true;
     errorMsg("ARM_PWM_WRITE");
@@ -276,9 +317,19 @@ void sendArmDiagnostic() {
                   ",clock_matches=" + String(clockMatches ? 1 : 0) +
                   ",configured=" + String(pwmConfigured ? 1 : 0) +
                   ",write_failed=" + String(pwmWriteFailed ? 1 : 0);
+  const uint32_t gripperFreq = gripperPwmReady ? ledcReadFreq(GRIPPER_PWM_PIN) : 0;
+  const uint32_t gripperDuty = gripperPwmReady ? ledcRead(GRIPPER_PWM_PIN) : 0;
   if (clockMatches) {
     uint8_t matching = 0;
     for (uint8_t i = 0; i < SERVO_COUNT; i++) {
+      if (i == GRIPPER_ID) {
+        if (gripperPwmReady &&
+            abs((int)gripperFreq - SERVO_FREQ) <= 1 &&
+            gripperDuty == angleToGripperDuty(currentAngles[i])) {
+          matching++;
+        }
+        continue;
+      }
       uint8_t ticks[4];
       const uint8_t reg = PCA9685_LED0_ON_L + 4 * pcaChannel[i];
       if (!readPcaRegisters(reg, ticks, sizeof(ticks))) continue;
@@ -288,6 +339,10 @@ void sendArmDiagnostic() {
     }
     result += ",channels_matching=" + String(matching) + "/" + String(SERVO_COUNT);
   }
+  result += ",gripper_gpio=" + String(GRIPPER_PWM_PIN) +
+            ",gripper_ready=" + String(gripperPwmReady ? 1 : 0) +
+            ",gripper_freq=" + String(gripperFreq) +
+            ",gripper_duty=" + String(gripperDuty);
   sendMsg(result);
 }
 
@@ -498,7 +553,7 @@ void beginSequence(uint8_t count, MotionKind kind) {
 }
 
 bool parseRunCommand(const String &payload, bool calibrated = false) {
-  if (!pwmConfigured) {
+  if (!armPwmReady()) {
     errorMsg("ARM_PWM_NOT_READY");
     return false;
   }
@@ -711,7 +766,7 @@ void handleSerialCommand(String cmd) {
       errorMsg("ARM_BUSY");
       return;
     }
-    if (!pwmConfigured) {
+    if (!armPwmReady()) {
       errorMsg("ARM_PWM_NOT_READY");
       return;
     }
@@ -775,7 +830,7 @@ void handleSerialCommand(String cmd) {
       errorMsg("SORT_BUSY");
       return;
     }
-    if (!pwmConfigured) {
+    if (!armPwmReady()) {
       errorMsg("ARM_PWM_NOT_READY");
       return;
     }
@@ -827,7 +882,7 @@ void handleSerialCommand(String cmd) {
       errorMsg("ARM_BUSY");
       return;
     }
-    if (!pwmConfigured) {
+    if (!armPwmReady()) {
       errorMsg("ARM_PWM_NOT_READY");
       return;
     }
@@ -881,7 +936,7 @@ void handleSerialCommand(String cmd) {
     String s = "MAP:";
     for (uint8_t i = 0; i < SERVO_COUNT; i++) {
       if (i > 0) s += ",";
-      s += String(pcaChannel[i]);
+      s += (i == GRIPPER_ID) ? ("GPIO" + String(GRIPPER_PWM_PIN)) : String(pcaChannel[i]);
     }
     sendMsg(s);
     return;
@@ -892,7 +947,7 @@ void handleSerialCommand(String cmd) {
       errorMsg("ARM_BUSY");
       return;
     }
-    if (!pwmConfigured) {
+    if (!armPwmReady()) {
       errorMsg("ARM_PWM_NOT_READY");
       return;
     }
@@ -1076,13 +1131,20 @@ void setup() {
                  readPcaRegisters(PCA9685_MODE1, &mode, 1) &&
                  readPcaRegisters(PCA9685_PRESCALE, &prescale, 1) &&
                  pwmClockConfigured(mode, prescale);
-  // Luôn thử xuất PWM ngay tại HOME khi khởi động (giống robot_teaching_web.ino).
+  setupGripperPWM();
+  // Luôn thử xuất PWM ngay tại HOME khi khởi động (S0..S4 qua PCA9685, S5 qua GPIO 7).
   for (uint8_t i = 0; i < SERVO_COUNT; i++) {
-    pwm.setPWM(pcaChannel[i], 0, angleToPulse(homeAngles[i], i));
+    if (i == GRIPPER_ID) {
+      if (gripperPwmReady) {
+        ledcWrite(GRIPPER_PWM_PIN, angleToGripperDuty(homeAngles[i]));
+      }
+    } else {
+      pwm.setPWM(pcaChannel[i], 0, angleToPulse(homeAngles[i], i));
+    }
     actualAngles[i] = homeAngles[i];
     currentAngles[i] = homeAngles[i];
   }
-  if (!pwmConfigured) {
+  if (!armPwmReady()) {
     errorMsg("ARM_PWM_NOT_READY");
   }
 

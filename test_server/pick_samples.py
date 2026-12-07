@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -13,7 +14,7 @@ import cv2
 import numpy as np
 
 from test_server.belt_detection import BeltVision
-from test_server.picking import PickVision, ZONES, encode_pick_sequence
+from test_server.picking import PickVision, ZONES, build_pick_steps, encode_pick_sequence
 
 ROUTE_NAMES = (
     "transit", "closed",
@@ -155,7 +156,33 @@ class SampleMap:
                 "pose": interpolate("pose"),
                 "above_pose": interpolate("above_pose"),
                 "samples": [point["id"] for point, _ in active],
+                "method": "delaunay",
             }
+        raise ValueError("Tâm vật nằm ngoài vùng các điểm đã dạy. Đặt thêm mẫu ở vị trí này.")
+
+    def predict_with_fallback(self, center: list[float], *, max_snap_px: float = 32.0) -> dict:
+        """Predict via Delaunay triangulation, or snap to a close taught point when <3 samples."""
+        if self.triangles:
+            try:
+                return self.predict(center)
+            except ValueError:
+                pass
+        if not self.points:
+            raise ValueError("Chưa có điểm mẫu nào cho camera này.")
+        nearest = min(self.points, key=lambda p: math.dist(p["center_px"], center))
+        dist = math.dist(nearest["center_px"], center)
+        if dist <= max_snap_px:
+            return {
+                "pose": list(nearest["pose"]),
+                "above_pose": list(nearest["above_pose"]) if nearest["above_pose"] else None,
+                "samples": [nearest["id"]],
+                "method": "nearest_snap",
+                "snap_distance_px": round(dist, 1),
+            }
+        if not self.triangles:
+            raise ValueError(
+                f"Cần ít nhất ba điểm mẫu không thẳng hàng (hoặc đặt vật cách điểm đã dạy ≤ {int(max_snap_px)} px; hiện lệch {dist:.0f} px)."
+            )
         raise ValueError("Tâm vật nằm ngoài vùng các điểm đã dạy. Đặt thêm mẫu ở vị trí này.")
 
 
@@ -180,6 +207,13 @@ class SamplePickVision:
         return self.belt.locate(image, include_contour=True)
 
     zone_for = staticmethod(PickVision.zone_for)
+
+    def steps(self, found: dict, zone: str) -> list[dict]:
+        predicted = self.map.predict(found["center_px"])
+        above, down = predicted["above_pose"][:5], predicted["pose"][:5]
+        if above == down:
+            raise ValueError("Tư thế tiếp cận và tư thế gắp nội suy trùng nhau ở vị trí này.")
+        return build_pick_steps(above, down, self.setup.poses, zone)
 
     def sequence(self, found: dict, zone: str) -> str:
         predicted = self.map.predict(found["center_px"])

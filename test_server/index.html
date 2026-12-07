@@ -225,8 +225,8 @@
     <a href="#visionTest"><span class="step-num">2</span> Tách nền và định vị</a>
     <a href="#beltTest"><span class="step-num">3</span> Băng chuyền và IR</a>
     <a href="#armTeaching"><span class="step-num">4</span> Cánh tay và kẹp</a>
-    <a href="#sampleTest"><span class="step-num">5</span> Dạy điểm mẫu</a>
-    <a href="#uartTest"><span class="step-num">6</span> Nhật ký UART</a>
+    <a href="#sampleTest"><span class="step-num">5</span> Dạy điểm mẫu &amp; Gắp thả</a>
+    <a href="/detach"><span class="step-num">★</span> /detach · Gán mã vào vật</a>
   </nav>
 
   <section class="card test-section" id="cameraTest" aria-labelledby="cameraHeading">
@@ -268,12 +268,36 @@
   </section>
 
   <section class="card test-section" id="visionTest" aria-labelledby="pickHeading">
-    <h2 class="step-title" id="pickHeading"><span class="step-num">2</span> Tách nền và định vị vật</h2>
-    <p class="callout">Ảnh băng chuyền trống là ảnh nền. Khi có vật, hệ thống so sánh ảnh mới với ảnh nền để tìm vùng thay đổi, từ đó vẽ khung bao và tính tâm vật.</p>
+    <div class="card-head">
+      <h2 class="step-title" id="pickHeading"><span class="step-num">2</span> Tách nền và định vị vật (2 Cam USB)</h2>
+      <div class="row">
+        <label class="row">Camera <select id="pickCamSlot"><option value="0" selected>Camera 1 (Slot 0)</option><option value="1">Camera 2 (Slot 1)</option></select></label>
+        <label class="row">Bộ định vị <select id="pickDetector"><option value="auto" selected>Tự động (Nền + YOLO-OBB)</option><option value="background">Tách nền chống bóng</option><option value="yolo">YOLO-OBB (2 Cam USB)</option></select></label>
+      </div>
+    </div>
+    <p class="callout">Hỗ trợ tách nền chống bóng đổ (không dính dây/khung nhôm), tự nhận vùng băng chuyền xanh và mô hình YOLO11n-OBB huấn luyện cho cả 2 camera USB.</p>
     <ol class="steps-grid" role="list">
-      <li><strong>1. Chụp nền trống</strong><p>Dừng băng chuyền và đưa bưu kiện, tay kẹp ra khỏi ảnh Camera 1.</p><button id="pickBackground" disabled aria-describedby="pickGate">Chụp nền trống</button></li>
-      <li><strong>2. Đặt một vật vào ảnh</strong><p>Đặt vật nằm trọn trong vùng quan sát, giữ nguyên camera và ánh sáng.</p></li>
-      <li><strong>3. Kiểm tra kết quả</strong><p>Bấm thử định vị, xem tâm vật rồi thử lại khi vật chạm mép.</p><button id="pickPreview" class="primary" disabled aria-describedby="pickGate">Thử định vị</button></li>
+      <li>
+        <strong>1. Chụp nền trống</strong>
+        <p>Dừng băng chuyền và lấy vật ra khỏi camera đang chọn.</p>
+        <div class="row">
+          <button id="pickBackground" disabled aria-describedby="pickGate">Chụp nền trống</button>
+          <button id="pickAutoBelt" disabled aria-describedby="pickGate">Tự nhận vùng băng chuyền</button>
+        </div>
+      </li>
+      <li>
+        <strong>2. Tùy chọn định vị</strong>
+        <p>Có thể định vị nhiều vật cùng lúc và chọn vật mục tiêu để kiểm tra hoặc gắp thả.</p>
+        <label><input id="pickAllowMultiple" type="checkbox" checked> Cho phép định vị nhiều vật</label>
+      </li>
+      <li>
+        <strong>3. Kiểm tra &amp; theo dõi trực tiếp</strong>
+        <p>Chụp thử 1 khung hình hoặc bật theo dõi liên tục tọa độ tâm, OBB và góc xoay.</p>
+        <div class="row">
+          <button id="pickPreview" class="primary" disabled aria-describedby="pickGate">Thử định vị</button>
+          <button id="pickLiveToggle" disabled aria-pressed="false">Theo dõi liên tục</button>
+        </div>
+      </li>
     </ol>
     <p id="pickGate" class="scan-status" role="status"></p>
     <div class="grid-2">
@@ -281,19 +305,23 @@
         <h3>Kết quả định vị</h3>
         <dl class="metrics" aria-live="polite">
           <dt>Trạng thái</dt><dd id="pickResultStatus">Chưa thử định vị</dd>
-          <dt>Ảnh (u, v)</dt><dd id="pickResultPixels">—</dd>
+          <dt>Bộ định vị</dt><dd id="pickResultDetector">—</dd>
+          <dt>Tâm thân (u, v)</dt><dd id="pickResultPixels">—</dd>
+          <dt>Tâm nắp sáng</dt><dd id="pickResultTop">—</dd>
+          <dt>Góc xoay OBB</dt><dd id="pickResultAngle">—</dd>
           <dt>Thực (X, Y)</dt><dd id="pickResultMm">—</dd>
           <dt>Khay phân loại</dt><dd><span id="pickResultZone">—</span></dd>
         </dl>
       </div>
       <div class="panel stack">
-        <h3>Ký hiệu trên ảnh</h3>
+        <h3>Ký hiệu &amp; danh sách vật phát hiện</h3>
         <ul class="legend">
-          <li><span class="swatch" aria-hidden="true"></span> Khung xanh lá · Vật hợp lệ</li>
-          <li><span class="swatch yellow" aria-hidden="true">+</span> Dấu cộng vàng · Tâm (u, v)</li>
-          <li><span class="swatch blue" aria-hidden="true"></span> Khung xanh dương · Mốc 1 → 2 → 3 → 4</li>
+          <li><span class="swatch" aria-hidden="true"></span> Khung xanh lá · Vật được chọn</li>
+          <li><span class="swatch yellow" aria-hidden="true">+</span> Dấu cộng vàng · Tâm thân (u, v)</li>
+          <li><span class="swatch blue" aria-hidden="true"></span> Khung xanh dương · Vùng băng chuyền / 4 mốc</li>
           <li><span class="swatch edge" aria-hidden="true"></span> Khung vàng nét đứt · Vật chạm mép</li>
         </ul>
+        <ul id="pickObjectList" class="scan-results" aria-live="polite"></ul>
       </div>
     </div>
     <details class="pick-config" id="pickConfig">
@@ -556,6 +584,46 @@
       <summary id="sampleCount">Điểm đã lưu</summary>
       <ul id="sampleList" class="sample-list"></ul>
     </details>
+
+    <details id="routeConfig" class="pick-config" open>
+      <summary>Dạy tư thế trung chuyển, kẹp đóng &amp; 4 khay thả (<span id="routeCount">0/10</span>)</summary>
+      <p class="muted">Dùng <a href="#armTeaching">Bước 4</a> đưa tay tới từng tư thế rồi bấm <strong>Lưu góc hiện tại</strong>. Nút <strong>Đi tới</strong> di chuyển mượt theo đoạn ≤14° và luôn giữ băng chuyền dừng.</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Tư thế</th><th>Mô tả</th><th>Góc S0–S5 đã lưu</th><th>Thao tác</th></tr></thead>
+          <tbody id="routeTableBody"></tbody>
+        </table>
+      </div>
+    </details>
+
+    <div class="panel stack" id="pickTestConsole">
+      <div class="card-head">
+        <h3>Test gắp thả (Chu trình tại chỗ &amp; Tự động băng chuyền)</h3>
+        <span id="pickTestBadge" class="badge">Sẵn sàng</span>
+      </div>
+      <p class="muted">Chu trình tại chỗ dùng <code>ARM:MOVE</code> + <code>SERVO</code> nên băng chuyền luôn <strong>STOPPED</strong> và có thể ngắt ngay bằng <strong>E-STOP</strong>. Nên chạy <strong>Xem trước quỹ đạo</strong> trước khi bấm chạy thật.</p>
+      <div class="row">
+        <label class="row">Nguồn gắp <select id="pickTestMode"><option value="samples" selected>Điểm mẫu (Bước 5)</option><option value="calibrated">4 mốc mm (Bước 2)</option></select></label>
+        <label class="row">Khay đích <select id="pickTestZone"><option value="AUTO" selected>Tự động theo mã</option><option value="BAC">BAC</option><option value="TRUNG">TRUNG</option><option value="NAM">NAM</option><option value="ERROR">ERROR</option></select></label>
+        <label class="row">Định vị <select id="pickTestDetector"><option value="auto" selected>Tự động</option><option value="background">Tách nền</option><option value="yolo">YOLO-OBB</option></select></label>
+        <label><input id="pickTestTopCenter" type="checkbox"> Tâm nắp sáng</label>
+        <label><input id="pickTestObbRotate" type="checkbox"> Xoay S4 theo OBB</label>
+      </div>
+      <div class="row">
+        <button id="pickDryRun">Xem trước quỹ đạo (Dry-run)</button>
+        <button id="pickRunOnce" class="primary">Chạy test gắp thả 1 chu trình</button>
+        <button id="pickCameraTrial">Thử dừng băng chuyền bằng camera</button>
+        <button id="pickAutoStart">Bật gắp thả tự động</button>
+        <button id="pickAutoStop" class="danger">Dừng tự động</button>
+      </div>
+      <p id="pickTestStatus" class="callout" role="status">Sẵn sàng thử gắp thả.</p>
+      <div id="pickPlanBox" class="table-wrap" hidden>
+        <table>
+          <thead><tr><th>#</th><th>Bước</th><th>S0 Đế</th><th>S1 Vai</th><th>S2 Khuỷu</th><th>S3 Cổ tay</th><th>S4 Xoay</th><th>S5 Kẹp</th></tr></thead>
+          <tbody id="pickPlanRows"></tbody>
+        </table>
+      </div>
+    </div>
   </section>
 
   <section class="card test-section" id="uartTest" aria-labelledby="uartHeading">
@@ -958,6 +1026,8 @@
         button.textContent = "Chế độ · " + (camParallelMode ? "Song song" : sharedMode);
         button.setAttribute("aria-pressed", String(camParallelMode));
         const cameras = data.available_cameras || [];
+        window.updatePickCameras?.(data.cameras, data.parcel_obb_ready);
+        window.updatePickTestStatus?.(data.pick_test, data.pick_auto);
         [0, 1].forEach(slot => {
           const info = data.cameras[String(slot)];
           const badge = ui("cam" + slot + "Fps");

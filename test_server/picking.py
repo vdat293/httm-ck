@@ -78,8 +78,31 @@ class PickVision:
                            (setup.width_mm, setup.depth_mm), (0, setup.depth_mm)])
         self.transform = cv2.getPerspectiveTransform(quad, rect)
 
-    def locate(self, image: np.ndarray | None) -> dict:
-        found = self.belt.locate(image, include_contour=True)
+    def to_mm(self, point_px: list[float] | tuple[float, float]) -> list[float]:
+        x, y = cv2.perspectiveTransform(
+            np.array([[[float(point_px[0]), float(point_px[1])]]], np.float64),
+            self.transform,
+        )[0, 0]
+        return [float(x), float(y)]
+
+    def locate(
+        self,
+        image: np.ndarray | None,
+        *,
+        allow_multiple: bool = False,
+        select_index: int | None = None,
+    ) -> dict:
+        found = self.belt.locate(
+            image,
+            include_contour=True,
+            allow_multiple=allow_multiple,
+            select_index=select_index,
+        )
+        # Annotate every detected object with mm coordinates when available.
+        for obj in found.get("objects", []):
+            ref_pt = obj.get("top_center_px") if self.setup.light_top and "top_center_px" in obj else obj["center_px"]
+            ox, oy = self.to_mm(ref_pt)
+            obj["xy_mm"] = [round(ox, 1), round(oy, 1)]
         if found["status"] == "partial":
             found["status"] = "edge"
         if found["status"] != "located":
@@ -99,14 +122,14 @@ class PickVision:
             cut = max(self.belt.min_area, cv2.contourArea(parcel) * 0.18)
             tops = [top for top in tops if cv2.contourArea(top) >= cut]
             if len(tops) != 1:
-                return {"status": "no_top"}
+                return {"status": "no_top", "objects": found.get("objects", [])}
             target = tops[0]
             moments = cv2.moments(target)
             u, v = moments["m10"] / moments["m00"], moments["m01"] / moments["m00"]
 
-        x, y = cv2.perspectiveTransform(np.array([[[u, v]]], np.float64), self.transform)[0, 0]
+        x, y = self.to_mm((u, v))
         if not (0 <= x <= self.setup.width_mm and 0 <= y <= self.setup.depth_mm):
-            return {"status": "edge", "bbox": found["bbox"]}
+            return {"status": "edge", "bbox": found["bbox"], "objects": found.get("objects", [])}
         return {
             **found,
             "center_px": [float(u), float(v)],
@@ -131,26 +154,87 @@ class PickVision:
         tracking = {code.tracking_code for code in matches if code.tracking_code}
         return zones.pop() if len(zones) == 1 and len(tracking) <= 1 else "ERROR"
 
+    @staticmethod
+    def zone_for_bbox(image: np.ndarray, bbox: list[int]) -> dict:
+        x1, y1, x2, y2 = bbox
+        h, w = image.shape[:2]
+        border = 14
+        left, top = max(0, x1 - border), max(0, y1 - border)
+        right, bottom = min(w, x2 + border), min(h, y2 + border)
+        crop = image[top:bottom, left:right]
+        if crop.size == 0:
+            return {"zone": "ERROR", "tracking_code": None, "codes": []}
+        matches = []
+        for code in decode_image_codes(crop):
+            if code.bbox:
+                cx = left + sum(px for px, _ in code.bbox) / len(code.bbox)
+                cy = top + sum(py for _, py in code.bbox) / len(code.bbox)
+                if x1 - 6 <= cx <= x2 + 6 and y1 - 6 <= cy <= y2 + 6:
+                    matches.append(code)
+            else:
+                matches.append(code)
+        zones = {code.zone for code in matches if code.zone in ZONES}
+        tracking = [code.tracking_code for code in matches if code.tracking_code]
+        zone = zones.pop() if len(zones) == 1 and len(set(tracking)) <= 1 else "ERROR"
+        return {
+            "zone": zone,
+            "tracking_code": tracking[0] if len(set(tracking)) == 1 else None,
+            "codes_count": len(matches),
+        }
+
     def sequence(self, found: dict, zone: str) -> str:
         return pick_sequence(self.setup, found["xy_mm"], zone)
+
+
+PICK_STEP_LABELS = (
+    "Di chuyển lên phía trên vật",
+    "Hạ kẹp xuống điểm gắp",
+    "Đóng kẹp giữ vật",
+    "Nhấc vật lên phía trên",
+    "Đưa vật về điểm trung chuyển",
+    "Đưa vật lên phía trên khay thả",
+    "Hạ vật xuống khay thả",
+    "Mở kẹp thả vật",
+    "Nhấc tay lên khỏi khay",
+    "Trở về điểm trung chuyển",
+)
+
+
+def build_pick_steps(
+    above: list[int], down: list[int], poses: dict[str, list[int]], zone: str,
+) -> list[dict]:
+    transit = poses["transit"]
+    opened, closed = transit[5], poses["closed"][5]
+    bin_above = poses[f"{zone}_above"][:5]
+    bin_down = poses[f"{zone}_down"][:5]
+    raw_steps = [
+        above + [opened],
+        down + [opened],
+        down + [closed],
+        above + [closed],
+        transit[:5] + [closed],
+        bin_above + [closed],
+        bin_down + [closed],
+        bin_down + [opened],
+        bin_above + [opened],
+        list(transit),
+    ]
+    return [
+        {"index": idx + 1, "label": label, "pose": step}
+        for idx, (label, step) in enumerate(zip(PICK_STEP_LABELS, raw_steps))
+    ]
 
 
 def encode_pick_sequence(
     above: list[int], down: list[int], poses: dict[str, list[int]], zone: str,
 ) -> str:
-    transit = poses["transit"]
-    opened, closed = transit[5], poses["closed"][5]
-    bin_above = poses[f"{zone}_above"][:5]
-    bin_down = poses[f"{zone}_down"][:5]
-    steps = [above + [opened], down + [opened], down + [closed], above + [closed],
-             transit[:5] + [closed], bin_above + [closed], bin_down + [closed],
-             bin_down + [opened], bin_above + [opened], transit]
+    steps = [item["pose"] for item in build_pick_steps(above, down, poses, zone)]
     return "|".join(",".join(map(str, step)) for step in steps)
 
 
-def pick_sequence(setup: PickSetup, xy_mm: list[float], zone: str) -> str:
+def interpolate_pick_poses(setup: PickSetup, xy_mm: list[float]) -> tuple[list[int], list[int]]:
     x, y = xy_mm[0] / setup.width_mm, xy_mm[1] / setup.depth_mm
-    if not (0 <= x <= 1 and 0 <= y <= 1) or zone not in ZONES:
+    if not (0 <= x <= 1 and 0 <= y <= 1):
         raise ValueError("Vị trí hoặc khay nằm ngoài cấu hình gắp.")
     weights = [(1 - x) * (1 - y), x * (1 - y), x * y, (1 - x) * y]
 
@@ -159,7 +243,14 @@ def pick_sequence(setup: PickSetup, xy_mm: list[float], zone: str) -> str:
         return [round(sum(weight * pose[joint] for weight, pose in zip(weights, corners)))
                 for joint in range(5)]
 
-    return encode_pick_sequence(interpolate("above"), interpolate("down"), setup.poses, zone)
+    return interpolate("above"), interpolate("down")
+
+
+def pick_sequence(setup: PickSetup, xy_mm: list[float], zone: str) -> str:
+    if zone not in ZONES:
+        raise ValueError("Vị trí hoặc khay nằm ngoài cấu hình gắp.")
+    above, down = interpolate_pick_poses(setup, xy_mm)
+    return encode_pick_sequence(above, down, setup.poses, zone)
 
 
 def stable_target(previous: dict, current: dict, width: int) -> bool:

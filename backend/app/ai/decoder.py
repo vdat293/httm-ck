@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import threading
 import unicodedata
 from collections.abc import Iterator
 from copy import deepcopy
@@ -61,6 +63,13 @@ ZONE_ALIASES: dict[str, str] = {
 }
 
 QR_FORMATS = {"QRCODE", "QR_CODE", "MICROQRCODE", "RMQRCODE"}
+DEFAULT_OBB_WEIGHTS = Path(__file__).resolve().parents[3] / "ai_training" / "weights" / "best.pt"
+OBB_CODE_CLASSES = {2, 3}  # 2: qr_code, 3: barcode
+
+_obb_lock = threading.Lock()
+_obb_model: Any = None
+_obb_loaded_path: Path | None = None
+_obb_failed = False
 
 
 @dataclass
@@ -199,8 +208,21 @@ def parse_parcel_payload(raw_text: str | None, code_type: str = "QR") -> Decoded
     )
 
 
+def _gamma_lut(gamma: float) -> np.ndarray:
+    return np.array([min(255, int(round(((i / 255.0) ** gamma) * 255.0))) for i in range(256)], dtype=np.uint8)
+
+
+_GAMMA_DARK = _gamma_lut(2.2)   # Giảm chói cho tem trắng bị lóa sáng
+_GAMMA_BRIGHT = _gamma_lut(0.55)  # Kéo sáng cho vùng tối / bóng đổ
+
+
+def _unsharp(gray: np.ndarray, alpha: float = 1.8, sigma: float = 1.4) -> np.ndarray:
+    blur = cv2.GaussianBlur(gray, (0, 0), sigma)
+    return cv2.addWeighted(gray, alpha, blur, 1.0 - alpha, 0)
+
+
 def _preprocess_variants(image_bgr: np.ndarray) -> list[np.ndarray]:
-    """Tạo các biến thể ảnh (gốc, xám, tăng tương phản CLAHE) để tăng tỷ lệ đọc mã."""
+    """Tạo các biến thể ảnh (gốc, xám, CLAHE, làm nét) để tăng tỷ lệ đọc mã toàn khung."""
     variants = [image_bgr]
     if cv2 is None:
         return variants
@@ -210,19 +232,159 @@ def _preprocess_variants(image_bgr: np.ndarray) -> list[np.ndarray]:
 
     clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
     variants.append(clahe.apply(gray))
+    variants.append(_unsharp(gray, alpha=1.7, sigma=1.2))
     return variants
 
 
-def _iter_decoded_codes(image_bgr: np.ndarray, *, multiple: bool = False) -> Iterator[DecodedParcel]:
-    if image_bgr is None or image_bgr.size == 0:
-        return
+def _preprocess_roi_variants(roi_bgr: np.ndarray, class_id: int = 2) -> list[np.ndarray]:
+    """Tạo bộ biến thể tăng cường chuyên biệt trên vùng ROI đã cắt & nắn thẳng từ YOLO-OBB."""
+    if cv2 is None:
+        return [roi_bgr]
+    gray = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY) if roi_bgr.ndim == 3 else roi_bgr
+    clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8)).apply(gray)
+    darkened = cv2.LUT(gray, _GAMMA_DARK)
+    brightened = cv2.LUT(gray, _GAMMA_BRIGHT)
+    _, otsu = cv2.threshold(cv2.GaussianBlur(gray, (3, 3), 0), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    variants = [
+        gray,
+        _unsharp(gray, alpha=1.85, sigma=1.4),
+        _unsharp(gray, alpha=2.3, sigma=2.8),
+        _unsharp(clahe, alpha=1.85, sigma=1.6),
+        _unsharp(darkened, alpha=2.2, sigma=2.4),
+        cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8)).apply(brightened),
+        otsu,
+    ]
+    if class_id == 3:
+        # Làm mượt dọc theo thanh mã vạch để khử nhiễu hạt/phản quang rồi tăng nét ngang
+        vert_smooth = cv2.GaussianBlur(gray, (1, 13), 0)
+        variants.insert(2, _unsharp(vert_smooth, alpha=2.4, sigma=3.0))
+    return variants
 
-    # Ưu tiên 1: zxing-cpp (đọc tốt cả 1D Barcode lẫn QR Code)
-    variants = _preprocess_variants(image_bgr)
+
+def _load_obb_model() -> Any | None:
+    """Tải lười mô hình YOLO-OBB (nếu đã huấn luyện best.pt và có ultralytics)."""
+    global _obb_model, _obb_loaded_path, _obb_failed
+    if os.environ.get("DISABLE_OBB_DECODER") == "1":
+        return None
+    weights_env = os.environ.get("YOLO_OBB_WEIGHTS")
+    weights_path = Path(weights_env) if weights_env else DEFAULT_OBB_WEIGHTS
+    if not weights_path.exists():
+        return None
+
+    with _obb_lock:
+        if _obb_model is not None and _obb_loaded_path == weights_path:
+            return _obb_model
+        if _obb_failed and _obb_loaded_path == weights_path:
+            return None
+        try:
+            from ultralytics import YOLO  # type: ignore
+
+            _obb_model = YOLO(str(weights_path))
+            _obb_loaded_path = weights_path
+            _obb_failed = False
+            return _obb_model
+        except Exception:
+            _obb_loaded_path = weights_path
+            _obb_failed = True
+            return None
+
+
+def _order_obb_corners(pts: np.ndarray) -> tuple[np.ndarray, float, float]:
+    """Chuẩn hóa 4 góc OBB theo thứ tự [TL, TR, BR, BL] sao cho cạnh dài nằm ngang."""
+    pts = np.asarray(pts, dtype=np.float32).reshape(4, 2)
+    edge01 = float(np.linalg.norm(pts[1] - pts[0]))
+    edge12 = float(np.linalg.norm(pts[2] - pts[1]))
+    if edge12 > edge01:
+        pts = np.roll(pts, -1, axis=0)
+        edge01, edge12 = edge12, edge01
+    # Đảm bảo chiều kim đồng hồ trong hệ tọa độ ảnh (y hướng xuống) mà vẫn giữ edge01 là cạnh dài
+    v1 = pts[1] - pts[0]
+    v2 = pts[3] - pts[0]
+    if v1[0] * v2[1] - v1[1] * v2[0] < 0:
+        pts = np.array([pts[1], pts[0], pts[3], pts[2]], dtype=np.float32)
+    return pts, max(edge01, 1.0), max(edge12, 1.0)
+
+
+def _expand_obb(pts: np.ndarray, pad_x: float, pad_y: float) -> np.ndarray:
+    """Nới rộng OBB theo 2 trục cục bộ để giữ vùng yên tĩnh (quiet zone) cho bộ giải mã."""
+    ux = pts[1] - pts[0]
+    uy = pts[3] - pts[0]
+    return np.array(
+        [
+            pts[0] - ux * pad_x - uy * pad_y,
+            pts[1] + ux * pad_x - uy * pad_y,
+            pts[2] + ux * pad_x + uy * pad_y,
+            pts[3] - ux * pad_x + uy * pad_y,
+        ],
+        dtype=np.float32,
+    )
+
+
+def _rectify_obb_roi(
+    image_bgr: np.ndarray, corners: np.ndarray, class_id: int
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Cắt, nắn thẳng phối cảnh và phóng to vùng OBB kèm quiet zone."""
+    if cv2 is None:
+        return None
+    ordered, width, height = _order_obb_corners(corners)
+    pad_x = 0.24 if class_id == 3 else 0.22
+    pad_y = 0.28 if class_id == 3 else 0.22
+    expanded = _expand_obb(ordered, pad_x=pad_x, pad_y=pad_y)
+
+    exp_w = width * (1.0 + 2.0 * pad_x)
+    exp_h = height * (1.0 + 2.0 * pad_y)
+    if class_id == 2:
+        side = int(np.clip(max(exp_w, exp_h) * 2.5, 280, 640))
+        dst_w = dst_h = side
+    else:
+        scale = max(2.2, 360.0 / max(exp_w, 1.0))
+        dst_w = int(np.clip(round(exp_w * scale), 320, 900))
+        dst_h = int(np.clip(round(exp_h * scale), 140, 480))
+
+    dst = np.array(
+        [[0, 0], [dst_w - 1, 0], [dst_w - 1, dst_h - 1], [0, dst_h - 1]],
+        dtype=np.float32,
+    )
+    matrix = cv2.getPerspectiveTransform(expanded, dst)
+    roi = cv2.warpPerspective(
+        image_bgr, matrix, (dst_w, dst_h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE
+    )
+    try:
+        inv_matrix = np.linalg.inv(matrix)
+    except np.linalg.LinAlgError:
+        return None
+    return roi, inv_matrix
+
+
+def _project_points(points: list[tuple[int, int]], inv_matrix: np.ndarray, img_shape: tuple[int, ...]) -> list[tuple[int, int]]:
+    arr = np.array(points, dtype=np.float32).reshape(-1, 1, 2)
+    mapped = cv2.perspectiveTransform(arr, inv_matrix).reshape(-1, 2)
+    h, w = img_shape[:2]
+    return [
+        (int(np.clip(round(x), 0, w - 1)), int(np.clip(round(y), 0, h - 1)))
+        for x, y in mapped
+    ]
+
+
+def _box_iou_overlaps(first_bbox: list[tuple[int, int]], second_bbox: list[tuple[int, int]]) -> bool:
+    fx, fy = zip(*first_bbox)
+    sx, sy = zip(*second_bbox)
+    width = max(0, min(max(fx), max(sx)) - max(min(fx), min(sx)) + 1)
+    height = max(0, min(max(fy), max(sy)) - max(min(fy), min(sy)) + 1)
+    first_area = (max(fx) - min(fx) + 1) * (max(fy) - min(fy) + 1)
+    second_area = (max(sx) - min(sx) + 1) * (max(sy) - min(sy) + 1)
+    return width * height >= 0.45 * min(first_area, second_area)
+
+
+def _decode_from_variants(variants: list[np.ndarray], *, multiple: bool) -> list[DecodedParcel]:
+    found: list[DecodedParcel] = []
     if zxingcpp is not None:
-        found = False
         for variant in variants:
-            results = [res for res in zxingcpp.read_barcodes(variant) if res.valid and res.text]
+            results = [
+                res
+                for res in zxingcpp.read_barcodes(variant, try_rotate=True, try_downscale=True, try_invert=True)
+                if res.valid and res.text
+            ]
             for res in results:
                 format_name = str(res.format).split(".")[-1]
                 parsed = parse_parcel_payload(res.text, code_type=format_name)
@@ -234,35 +396,98 @@ def _iter_decoded_codes(image_bgr: np.ndarray, *, multiple: bool = False) -> Ite
                     (int(pos.bottom_right.x), int(pos.bottom_right.y)),
                     (int(pos.bottom_left.x), int(pos.bottom_left.y)),
                 ]
-                yield parsed
-            if results:
-                found = True
-                if not multiple:
-                    return
-        if found:
-            return
+                if not any(_same_code_location(parsed, prev) for prev in found):
+                    found.append(parsed)
+            if found and not multiple:
+                return found
 
-    # Ưu tiên 2: OpenCV QRCodeDetector dự phòng
+    if found:
+        return found
+
     if cv2 is not None:
         detector = cv2.QRCodeDetector()
         if multiple:
-            found = False
             for variant in variants:
                 ok, texts, points, _ = detector.detectAndDecodeMulti(variant)
                 if not ok or points is None:
                     continue
                 for text, corners in zip(texts, points):
                     if text:
-                        found = True
-                        yield _parse_opencv_qr(text, corners)
+                        parsed = _parse_opencv_qr(text, corners)
+                        if not any(_same_code_location(parsed, prev) for prev in found):
+                            found.append(parsed)
             if found:
-                return
+                return found
         for variant in variants:
             text, points, _ = detector.detectAndDecode(variant)
             if text:
                 corners = points[0] if points is not None and len(points) else None
-                yield _parse_opencv_qr(text, corners)
+                found.append(_parse_opencv_qr(text, corners))
+                return found
+    return found
+
+
+def _iter_obb_decoded_codes(
+    image_bgr: np.ndarray, existing: list[DecodedParcel], *, multiple: bool
+) -> Iterator[DecodedParcel]:
+    if cv2 is None:
+        return
+    model = _load_obb_model()
+    if model is None:
+        return
+
+    with _obb_lock:
+        try:
+            predictions = model.predict(image_bgr, conf=0.40, imgsz=640, verbose=False)
+        except Exception:
+            return
+
+    if not predictions or predictions[0].obb is None or len(predictions[0].obb) == 0:
+        return
+
+    obb = predictions[0].obb
+    polys = obb.xyxyxyxy.cpu().numpy()
+    classes = obb.cls.cpu().numpy().astype(int)
+    confs = obb.conf.cpu().numpy()
+    order = np.argsort(-confs)
+
+    for idx in order:
+        class_id = int(classes[idx])
+        if class_id not in OBB_CODE_CLASSES:
+            continue
+        poly = polys[idx]
+        poly_bbox = [(int(round(x)), int(round(y))) for x, y in poly]
+        # Bỏ qua vùng mã đã được đọc thành công ở bước quét toàn khung.
+        if any(prev.bbox and _box_iou_overlaps(poly_bbox, prev.bbox) for prev in existing):
+            continue
+
+        rectified = _rectify_obb_roi(image_bgr, poly, class_id)
+        if rectified is None:
+            continue
+        roi, inv_matrix = rectified
+        roi_codes = _decode_from_variants(_preprocess_roi_variants(roi, class_id=class_id), multiple=False)
+        for code in roi_codes:
+            code.bbox = _project_points(code.bbox, inv_matrix, image_bgr.shape) if code.bbox else poly_bbox
+            yield code
+            if not multiple:
                 return
+
+
+def _iter_decoded_codes(image_bgr: np.ndarray, *, multiple: bool = False) -> Iterator[DecodedParcel]:
+    if image_bgr is None or image_bgr.size == 0:
+        return
+
+    full_codes = _decode_from_variants(_preprocess_variants(image_bgr), multiple=multiple)
+    for code in full_codes:
+        yield code
+        if not multiple:
+            return
+
+    # Bước 2: Dùng YOLO-OBB xác định vùng mã bị xoay/lóa/tối, nắn thẳng ROI rồi giải mã lại.
+    for obb_code in _iter_obb_decoded_codes(image_bgr, full_codes, multiple=multiple):
+        yield obb_code
+        if not multiple:
+            return
 
 
 def _parse_opencv_qr(text: str, corners: np.ndarray | None) -> DecodedParcel:

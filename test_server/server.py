@@ -18,7 +18,7 @@ from collections import deque
 from contextlib import asynccontextmanager
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import cv2
 import numpy as np
@@ -39,14 +39,30 @@ if not __package__:
 from backend.app.ai.decoder import decode_image_codes
 from backend.app.hardware.serial_transport import SerialTransport
 from test_server.arm_kinematics import ArmGeometry, ArmSetup, GripRequest, JogRequest, JointJogRequest
-from test_server.belt_detection import BeltVision
-from test_server.pick_samples import ROUTE_NAMES, SampleDraft, SampleMap, SampleStore
-from test_server.picking import PickSetup, PickVision, decode_jpeg
+from test_server.belt_detection import (
+    BeltVision,
+    ParcelOBBLocator,
+    detect_green_belt_quad,
+    locate_parcel_smart,
+)
+from test_server.detach import ParcelTracker, analyze_detach_frame
+from test_server.detach_train import DEFAULT_CAPTURE_DIR, RealCaptureStore
+from test_server.pick_controller import PickController
+from test_server.pick_samples import ROUTE_NAMES, SampleDraft, SampleMap, SamplePickVision, SampleStore
+from test_server.picking import (
+    ZONES,
+    PickSetup,
+    PickVision,
+    build_pick_steps,
+    decode_jpeg,
+    interpolate_pick_poses,
+)
 
 PICK_SETUP_FILE = BASE_DIR / "pick_setup.json"
 BELT_BACKGROUND_FILE = BASE_DIR / "belt_background.json"
 ARM_SETUP_FILE = BASE_DIR / "arm_setup.json"
 PICK_SAMPLE_DB = BASE_DIR / "pick_samples.sqlite3"
+DETACH_CAPTURE_DIR = DEFAULT_CAPTURE_DIR
 SAMPLE_DRAFT_TTL = 1800
 sample_drafts: dict[str, SampleDraft] = {}
 
@@ -552,24 +568,62 @@ class DualCameraManager:
 serial_mgr = SerialManager()
 dual_cam = DualCameraManager()
 available_cameras: list[dict[str, Any]] = []
+detach_trackers = [ParcelTracker(), ParcelTracker()]
+auto_pick_slot = 0
+pick_controller = PickController(
+    lambda cmd: serial_mgr.send(cmd),
+    lambda: serial_mgr.connected,
+    lambda: dual_cam.uids[auto_pick_slot],
+    lambda: dual_cam.latest_frame(auto_pick_slot),
+)
+pick_test_state: dict[str, Any] = {
+    "running": False,
+    "state": "idle",
+    "message": "Sẵn sàng thử gắp thả.",
+    "step": 0,
+    "total_steps": 0,
+    "step_label": "",
+    "zone": None,
+    "target": None,
+}
 
 
-def pick_setup_from_disk() -> PickSetup | None:
+def _read_pick_setup_blob() -> dict[str, Any]:
     if not PICK_SETUP_FILE.exists():
+        return {}
+    try:
+        data = json.loads(PICK_SETUP_FILE.read_bytes())
+        return data if isinstance(data, dict) else {}
+    except (ValueError, OSError) as exc:
+        raise HTTPException(409, "Không đọc được cấu hình gắp đã lưu.") from exc
+
+
+def pick_setup_from_disk(camera_uid: str | None = None) -> PickSetup | None:
+    raw = _read_pick_setup_blob()
+    if not raw:
         return None
     try:
-        return PickSetup.model_validate_json(PICK_SETUP_FILE.read_bytes())
+        cameras = raw.get("_cameras")
+        if camera_uid and isinstance(cameras, dict) and camera_uid in cameras:
+            return PickSetup.model_validate(cameras[camera_uid])
+        if "camera_uid" in raw:
+            setup = PickSetup.model_validate(raw)
+            if camera_uid is None or setup.camera_uid == camera_uid:
+                return setup
+        return None
     except (ValueError, OSError) as exc:
         raise HTTPException(409, "Không đọc được cấu hình gắp đã lưu.") from exc
 
 
 def require_manual():
+    if pick_controller.active:
+        raise HTTPException(409, "Đang chạy chế độ gắp thả tự động. Bấm Dừng trước khi thao tác tay.")
     if serial_mgr.arm_busy:
         raise HTTPException(409, "Đang chờ ESP32 xác nhận thao tác cánh tay.")
 
 
 def handle_hardware_line(line: str):
-    if line == "READY":
+    if line == "READY" and not pick_controller.active:
         serial_mgr.initial_stop_pending = True
         serial_mgr.belt_state = "UNKNOWN"
         serial_mgr.protocol = None
@@ -578,6 +632,8 @@ def handle_hardware_line(line: str):
         serial_mgr.send("STOP")
     elif line == "PROTO:2":
         serial_mgr.send("LINK:PING", log=False)
+    if pick_controller.active:
+        pick_controller.on_serial(line)
 
 
 async def poll_serial_status():
@@ -655,15 +711,61 @@ class ServoReq(BaseModel):
 
 
 class BeltBackgroundReq(BaseModel):
+    slot: int = 0
     points: list[tuple[float, float]] | None = None
     camera_uid: str | None = None
     frame_size: tuple[int, int] | None = None
+    auto_belt: bool = False
+
+
+class MovePoseReq(BaseModel):
+    pose: list[int] | None = None
+    route: str | None = None
+
+
+class PickTestReq(BaseModel):
+    slot: int = 0
+    mode: Literal["samples", "calibrated"] = "samples"
+    zone: Literal["AUTO", "BAC", "TRUNG", "NAM", "ERROR"] = "AUTO"
+    detector: Literal["auto", "background", "yolo"] = "auto"
+    select_index: int | None = None
+    dry_run: bool = True
+    use_top_center: bool = False
+    use_obb_rotate: bool = False
+
+
+class AutoPickReq(BaseModel):
+    slot: int = 0
+    samples: bool = True
+
+
+class DetachTrainCaptureReq(BaseModel):
+    slot: int = 0
+    category: Literal["empty", "object"] = "object"
+    subcategory: Literal["normal", "multi", "damaged", "hard_light", "rotated"] = "normal"
+    note: str = ""
 
 
 @app.get("/", response_class=HTMLResponse)
 async def index() -> HTMLResponse:
     return HTMLResponse(
         content=(BASE_DIR / "index.html").read_text(encoding="utf-8"),
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+    )
+
+
+@app.get("/detach", response_class=HTMLResponse)
+async def detach_page() -> HTMLResponse:
+    return HTMLResponse(
+        content=(BASE_DIR / "detach.html").read_text(encoding="utf-8"),
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+    )
+
+
+@app.get("/detach-train", response_class=HTMLResponse)
+async def detach_train_page() -> HTMLResponse:
+    return HTMLResponse(
+        content=(BASE_DIR / "detach_train.html").read_text(encoding="utf-8"),
         headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
     )
 
@@ -691,6 +793,9 @@ async def get_status():
         "camera_provider": "opencv" if sys.platform == "win32" else "avfoundation",
         "cam_parallel_mode": dual_cam.parallel,
         "cameras": dual_cam.status_dict(),
+        "pick_auto": pick_controller.status(),
+        "pick_test": pick_test_state,
+        "parcel_obb_ready": ParcelOBBLocator.default().available,
         "logs": list(serial_mgr.logs)[-100:],
     }
 
@@ -769,7 +874,7 @@ async def serial_command(req: CommandReq):
         raise HTTPException(400, "Nhập từng lệnh UART. Dùng bảng thử cánh tay để di chuyển XYZ.")
     if command == "STOP":
         serial_mgr.interrupt_arm()
-        ok = serial_mgr.send("STOP")
+        ok = pick_controller.stop() if pick_controller.active else serial_mgr.send("STOP")
     else:
         if command not in {"PING", "GETPOS", "BELT:STATUS", "SENSOR:STATUS"}:
             require_manual()
@@ -790,7 +895,9 @@ async def system_start():
 async def system_estop():
     """Dừng khẩn cấp: ngắt ngay băng chuyền và dừng chuỗi chuyển động cánh tay."""
     serial_mgr.interrupt_arm()
-    ok = serial_mgr.send("STOP")
+    if pick_test_state["running"]:
+        pick_test_state.update(running=False, state="stopped", message="Đã dừng khẩn cấp chu trình thử gắp thả.")
+    ok = pick_controller.stop() if pick_controller.active else serial_mgr.send("STOP")
     return {"ok": ok, "action": "EMERGENCY_STOP"}
 
 
@@ -979,89 +1086,167 @@ async def arm_gripper(req: GripRequest):
         return {"pose": current, "setup": setup}
 
 
+def _validate_slot(slot: int) -> int:
+    if slot not in (0, 1):
+        raise HTTPException(404, "Camera chỉ hỗ trợ slot 0 (Camera 1) hoặc 1 (Camera 2).")
+    return slot
+
+
 @app.get("/api/pick/setup")
-def get_pick_setup(summary: bool = False):
-    setup = pick_setup_from_disk()
+def get_pick_setup(summary: bool = False, slot: int = 0):
+    slot = _validate_slot(slot)
+    camera_uid = dual_cam.uids[slot]
+    setup = pick_setup_from_disk(camera_uid or None)
     if not summary:
         return setup
-    camera_uid = dual_cam.uids[0]
     background = belt_background(camera_uid) if camera_uid else None
+    saved_bg_uids = list_saved_background_uids()
     return {
+        "slot": slot,
         "camera_uid": camera_uid,
         "calibration_camera_uid": setup.camera_uid if setup else None,
         "calibration_frame_size": setup.frame_size if setup else None,
         "background_frame_size": background.size if background else None,
+        "background_points": background.points if background else None,
+        "saved_background_uids": saved_bg_uids,
+        "parcel_obb_ready": ParcelOBBLocator.default().available,
     }
 
 
 @app.post("/api/pick/setup")
-async def save_pick_setup(setup: PickSetup):
+async def save_pick_setup(setup: PickSetup, slot: int | None = None):
     require_manual()
-    if setup.camera_uid != dual_cam.uids[0]:
-        raise HTTPException(409, "Cấu hình phải dùng đúng thiết bị đang gán cho Camera 1.")
+    if slot is not None:
+        slot = _validate_slot(slot)
+        if setup.camera_uid != dual_cam.uids[slot]:
+            raise HTTPException(409, f"Cấu hình phải dùng đúng thiết bị đang gán cho Camera {slot + 1}.")
+    elif setup.camera_uid not in dual_cam.uids or not setup.camera_uid:
+        raise HTTPException(409, "Cấu hình phải dùng đúng thiết bị đang gán cho Camera 1 hoặc Camera 2.")
+    existing_blob = _read_pick_setup_blob() if PICK_SETUP_FILE.exists() else {}
+    cameras = dict(existing_blob.get("_cameras", {})) if isinstance(existing_blob.get("_cameras"), dict) else {}
+    if "camera_uid" in existing_blob and existing_blob["camera_uid"] not in cameras:
+        cameras[existing_blob["camera_uid"]] = {
+            k: v for k, v in existing_blob.items() if k != "_cameras"
+        }
+    dumped = setup.model_dump(mode="json")
+    cameras[setup.camera_uid] = dumped
+    payload = {**dumped, "_cameras": cameras}
     file = tempfile.NamedTemporaryFile(dir=PICK_SETUP_FILE.parent, delete=False)
     temp_path = Path(file.name)
     try:
         with file:
-            file.write(setup.model_dump_json().encode())
+            file.write(json.dumps(payload).encode())
         temp_path.replace(PICK_SETUP_FILE)
     finally:
         temp_path.unlink(missing_ok=True)
     return {"ok": True, "motion_problem": setup.motion_problem()}
 
 
-def pick_snapshot():
-    uid = dual_cam.uids[0]
-    jpeg, frame_time = dual_cam.latest_frame(0)
+def pick_snapshot(slot: int = 0):
+    slot = _validate_slot(slot)
+    uid = dual_cam.uids[slot]
+    jpeg, frame_time = dual_cam.latest_frame(slot)
     if not uid or jpeg is None or time.time() - frame_time > 2:
-        raise HTTPException(409, "Camera 1 chưa có khung hình mới.")
+        raise HTTPException(409, f"Camera {slot + 1} chưa có khung hình mới.")
     image = decode_jpeg(jpeg)
     if image is None:
-        raise HTTPException(409, "Không đọc được khung hình Camera 1.")
+        raise HTTPException(409, f"Không đọc được khung hình Camera {slot + 1}.")
     return uid, jpeg, image
 
 
-@lru_cache(maxsize=2)
-def load_belt_background(path: Path, modified: int) -> tuple[str, list, BeltVision]:
+@lru_cache(maxsize=4)
+def _load_belt_background_map(path: Path, modified: int) -> dict[str, tuple[list, BeltVision]]:
     data = json.loads(path.read_bytes())
-    image = decode_jpeg(base64.b64decode(data["jpeg"]))
-    if image is None:
-        raise ValueError("Không đọc được ảnh nền.")
-    return data["camera_uid"], data["points"], BeltVision(image, data["points"])
+    entries: dict[str, dict[str, Any]] = {}
+    if isinstance(data.get("_cameras"), dict):
+        entries.update(data["_cameras"])
+    if "camera_uid" in data and "jpeg" in data and data["camera_uid"] not in entries:
+        entries[data["camera_uid"]] = {
+            "camera_uid": data["camera_uid"],
+            "points": data["points"],
+            "jpeg": data["jpeg"],
+        }
+    result: dict[str, tuple[list, BeltVision]] = {}
+    for uid, entry in entries.items():
+        try:
+            image = decode_jpeg(base64.b64decode(entry["jpeg"]))
+            if image is None:
+                continue
+            result[uid] = (entry["points"], BeltVision(image, entry["points"]))
+        except (ValueError, KeyError, TypeError):
+            continue
+    return result
+
+
+def list_saved_background_uids() -> list[str]:
+    try:
+        mapping = _load_belt_background_map(BELT_BACKGROUND_FILE, BELT_BACKGROUND_FILE.stat().st_mtime_ns)
+        return list(mapping.keys())
+    except (OSError, ValueError, KeyError):
+        return []
+
+
+def belt_background_entry(uid: str) -> tuple[list, BeltVision] | None:
+    if not uid:
+        return None
+    try:
+        mapping = _load_belt_background_map(BELT_BACKGROUND_FILE, BELT_BACKGROUND_FILE.stat().st_mtime_ns)
+        return mapping.get(uid)
+    except (OSError, ValueError, KeyError):
+        return None
 
 
 def belt_background(uid: str) -> BeltVision | None:
-    try:
-        camera_uid, _, vision = load_belt_background(
-            BELT_BACKGROUND_FILE, BELT_BACKGROUND_FILE.stat().st_mtime_ns,
-        )
-        return vision if camera_uid == uid else None
-    except (OSError, ValueError, KeyError):
-        return None
+    entry = belt_background_entry(uid)
+    return entry[1] if entry else None
 
 
 @app.post("/api/pick/background")
 async def capture_belt_background(req: BeltBackgroundReq):
     require_manual()
+    slot = _validate_slot(req.slot)
     if serial_mgr.connected and serial_mgr.belt_state != "STOPPED":
         raise HTTPException(409, "Dừng băng chuyền và lấy vật ra trước khi chụp nền.")
-    uid, jpeg, image = pick_snapshot()
+    uid, jpeg, image = pick_snapshot(slot)
     height, width = image.shape[:2]
     points = req.points
     if (req.camera_uid is not None and req.camera_uid != uid
             or req.frame_size is not None and req.frame_size != (width, height)):
         points = None
+    if req.auto_belt:
+        points = detect_green_belt_quad(image)
     if points is None:
-        existing = belt_background(uid)
-        if existing and existing.size == (width, height):
-            _, points, _ = load_belt_background(BELT_BACKGROUND_FILE, BELT_BACKGROUND_FILE.stat().st_mtime_ns)
+        existing_entry = belt_background_entry(uid)
+        if not req.auto_belt and existing_entry and existing_entry[1].size == (width, height):
+            points = existing_entry[0]
         else:
-            points = [(0, 0), (width - 1, 0), (width - 1, height - 1), (0, height - 1)]
+            detected_quad = detect_green_belt_quad(image)
+            points = detected_quad if detected_quad is not None else [
+                (0, 0), (width - 1, 0), (width - 1, height - 1), (0, height - 1)
+            ]
     try:
         BeltVision(image, points)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
-    data = {"camera_uid": uid, "points": points, "jpeg": base64.b64encode(jpeg).decode("ascii")}
+
+    existing_cameras: dict[str, Any] = {}
+    if BELT_BACKGROUND_FILE.exists():
+        try:
+            old = json.loads(BELT_BACKGROUND_FILE.read_bytes())
+            if isinstance(old.get("_cameras"), dict):
+                existing_cameras.update(old["_cameras"])
+            if "camera_uid" in old and "jpeg" in old and old["camera_uid"] not in existing_cameras:
+                existing_cameras[old["camera_uid"]] = {
+                    "camera_uid": old["camera_uid"],
+                    "points": old["points"],
+                    "jpeg": old["jpeg"],
+                }
+        except (OSError, ValueError):
+            pass
+
+    entry = {"camera_uid": uid, "points": points, "jpeg": base64.b64encode(jpeg).decode("ascii")}
+    existing_cameras[uid] = entry
+    data = {**entry, "_cameras": existing_cameras}
     file = tempfile.NamedTemporaryFile(dir=BELT_BACKGROUND_FILE.parent, delete=False)
     temp_path = Path(file.name)
     try:
@@ -1070,46 +1255,133 @@ async def capture_belt_background(req: BeltBackgroundReq):
         temp_path.replace(BELT_BACKGROUND_FILE)
     finally:
         temp_path.unlink(missing_ok=True)
-    return {"ok": True, **data, "background": data["jpeg"], "frame_size": [width, height]}
+    return {
+        "ok": True,
+        "slot": slot,
+        "camera_uid": uid,
+        "points": points,
+        "jpeg": entry["jpeg"],
+        "background": entry["jpeg"],
+        "frame_size": [width, height],
+    }
+
+
+def _locate_on_image(
+    uid: str,
+    image: np.ndarray,
+    *,
+    calibrated: bool = True,
+    detector: str = "auto",
+    allow_multiple: bool = False,
+    select_index: int | None = None,
+    decode_zone: bool = True,
+) -> dict[str, Any]:
+    setup = pick_setup_from_disk(uid) if calibrated else None
+    if setup is not None and setup.camera_uid == uid and detector != "yolo":
+        vision = PickVision(setup)
+        found = vision.locate(image, allow_multiple=allow_multiple, select_index=select_index)
+        parcel = found.pop("parcel", None)
+        if decode_zone and parcel is not None:
+            found["zone"] = PickVision.zone_for(image, parcel)
+        return found
+
+    belt_vis = belt_background(uid)
+    found = locate_parcel_smart(
+        image,
+        belt_vis,
+        detector=detector,
+        allow_multiple=allow_multiple,
+        select_index=select_index,
+        include_contour=True,
+    )
+    parcel = found.pop("parcel", None)
+    # If calibrated 4-corner setup exists and YOLO was explicitly selected, still compute xy_mm.
+    if setup is not None and setup.camera_uid == uid:
+        pv = PickVision(setup)
+        for obj in found.get("objects", []):
+            ref_pt = obj.get("top_center_px") if setup.light_top and "top_center_px" in obj else obj["center_px"]
+            obj["xy_mm"] = [round(v, 1) for v in pv.to_mm(ref_pt)]
+        if found.get("status") == "located" and "center_px" in found:
+            ref_pt = found.get("top_center_px") if setup.light_top and "top_center_px" in found else found["center_px"]
+            found["xy_mm"] = pv.to_mm(ref_pt)
+    if decode_zone:
+        if parcel is not None and found.get("status") == "located":
+            zinfo = PickVision.zone_for_bbox(image, found["bbox"])
+            found["zone"] = zinfo["zone"]
+            if zinfo["tracking_code"]:
+                found["tracking_code"] = zinfo["tracking_code"]
+        for obj in found.get("objects", []):
+            if "bbox" in obj and "zone" not in obj:
+                zinfo = PickVision.zone_for_bbox(image, obj["bbox"])
+                obj["zone"] = zinfo["zone"]
+                if zinfo["tracking_code"]:
+                    obj["tracking_code"] = zinfo["tracking_code"]
+    return found
 
 
 @app.get("/api/pick/frame")
-def get_pick_frame(locate: bool = False, calibrated: bool = True):
-    uid, jpeg, image = pick_snapshot()
-    result = {
-        "camera_uid": uid, "frame_size": [image.shape[1], image.shape[0]],
+def get_pick_frame(
+    locate: bool = False,
+    calibrated: bool = True,
+    slot: int = 0,
+    detector: str = "auto",
+    allow_multiple: bool = False,
+    select_index: int | None = None,
+):
+    slot = _validate_slot(slot)
+    uid, jpeg, image = pick_snapshot(slot)
+    result: dict[str, Any] = {
+        "slot": slot,
+        "camera_uid": uid,
+        "frame_size": [image.shape[1], image.shape[0]],
         "jpeg": base64.b64encode(jpeg).decode("ascii"),
     }
     if locate:
-        setup = pick_setup_from_disk() if calibrated else None
-        if setup is None or setup.camera_uid != uid:
-            vision = belt_background(uid)
-            found = vision.locate(image) if vision else {"status": "no_background"}
-        else:
-            found = PickVision(setup).locate(image)
-            parcel = found.pop("parcel", None)
-            if parcel is not None:
-                found["zone"] = PickVision.zone_for(image, parcel)
-        result["target"] = found
+        result["target"] = _locate_on_image(
+            uid,
+            image,
+            calibrated=calibrated,
+            detector=detector,
+            allow_multiple=allow_multiple,
+            select_index=select_index,
+            decode_zone=True,
+        )
     return result
 
 
 @app.get("/api/pick/live")
-def locate_belt_live(after: float | None = None):
-    jpeg, timestamp = dual_cam.latest_frame(0)
-    if jpeg is None or time.time() - timestamp > 0.8:
+def locate_belt_live(
+    after: float | None = None,
+    slot: int = 0,
+    detector: str = "auto",
+    allow_multiple: bool = True,
+    calibrated: bool = False,
+):
+    slot = _validate_slot(slot)
+    jpeg, timestamp = dual_cam.latest_frame(slot)
+    if jpeg is None or time.time() - timestamp > 1.5:
         return {"status": "offline"}
     if after == timestamp:
         return {"status": "unchanged"}
     image = decode_jpeg(jpeg)
     if image is None:
         return {"status": "offline"}
-    vision = belt_background(dual_cam.uids[0])
+    uid = dual_cam.uids[slot]
+    target = _locate_on_image(
+        uid,
+        image,
+        calibrated=calibrated,
+        detector=detector,
+        allow_multiple=allow_multiple,
+        decode_zone=False,
+    )
     return {
         "status": "ready",
+        "slot": slot,
+        "camera_uid": uid,
         "frame_time": timestamp,
         "frame_size": [image.shape[1], image.shape[0]],
-        "target": vision.locate(image) if vision else {"status": "no_background"},
+        "target": target,
     }
 
 
@@ -1122,21 +1394,37 @@ async def get_pick_pose():
         raise HTTPException(409, str(exc)) from exc
 
 
-def sample_camera():
-    uid, jpeg, image = pick_snapshot()
+def sample_camera(slot: int = 0):
+    uid, jpeg, image = pick_snapshot(slot)
     vision = belt_background(uid)
     if vision is None:
-        raise HTTPException(409, "Chụp ảnh băng chuyền trống trước khi dạy điểm gắp.")
+        raise HTTPException(409, f"Chụp ảnh băng chuyền trống cho Camera {slot + 1} trước khi dạy điểm gắp.")
     if image.shape[1::-1] != vision.size:
         raise HTTPException(409, "Kích thước ảnh đã thay đổi. Chụp lại nền trống.")
     return uid, jpeg, image, vision
 
 
-def current_sample_target():
-    uid, jpeg, image, vision = sample_camera()
-    target = vision.locate(image)
+def current_sample_target(
+    slot: int = 0,
+    *,
+    allow_multiple: bool = False,
+    select_index: int | None = None,
+    detector: str = "auto",
+):
+    uid, jpeg, image, vision = sample_camera(slot)
+    target = locate_parcel_smart(
+        image,
+        vision,
+        detector=detector,
+        allow_multiple=allow_multiple,
+        select_index=select_index,
+        include_contour=False,
+    )
     if target["status"] != "located":
-        raise HTTPException(409, "Đặt một vật trọn trong Camera 1 và đưa tay kẹp ra khỏi ảnh trước khi chụp.")
+        raise HTTPException(
+            409,
+            f"Đặt một vật trọn trong Camera {slot + 1} và đưa tay kẹp ra khỏi ảnh trước khi chụp ({target['status']}).",
+        )
     return uid, jpeg, vision, target
 
 
@@ -1158,22 +1446,36 @@ def list_pick_samples():
 
 
 @app.post("/api/pick/samples/capture")
-async def capture_pick_sample():
+async def capture_pick_sample(slot: int = 0, allow_multiple: bool = False, select_index: int | None = None):
     require_manual()
+    slot = _validate_slot(slot)
     if serial_mgr.belt_state != "STOPPED":
         raise HTTPException(409, "Dừng băng chuyền trước khi chụp mẫu.")
-    uid, jpeg, vision, target = current_sample_target()
+    uid, jpeg, vision, target = current_sample_target(
+        slot, allow_multiple=allow_multiple, select_index=select_index
+    )
     now = time.time()
     for key, draft in list(sample_drafts.items()):
         if now - draft.frame_time > SAMPLE_DRAFT_TTL:
             del sample_drafts[key]
     if len(sample_drafts) >= 8:
         del sample_drafts[next(iter(sample_drafts))]
-    draft = SampleDraft(uuid.uuid4().hex, uid, vision.size,
-                        tuple(target["center_px"]), target["bbox"], now, jpeg)
+    draft = SampleDraft(
+        uuid.uuid4().hex,
+        uid,
+        vision.size,
+        tuple(target["center_px"]),
+        target["bbox"],
+        now,
+        jpeg,
+    )
     sample_drafts[draft.key] = draft
     return {
-        "id": draft.key, "frame_size": draft.frame_size, "target": target,
+        "id": draft.key,
+        "slot": slot,
+        "camera_uid": uid,
+        "frame_size": draft.frame_size,
+        "target": target,
         "jpeg": base64.b64encode(jpeg).decode("ascii"),
     }
 
@@ -1182,9 +1484,10 @@ def active_sample_draft(key: str):
     draft = sample_drafts.get(key)
     if draft is None or time.time() - draft.frame_time > SAMPLE_DRAFT_TTL:
         raise ValueError("Ảnh mẫu đã hết hạn. Chụp lại vật trước khi ghi điểm.")
-    uid, jpeg, image = pick_snapshot()
+    slot = 1 if dual_cam.uids[1] == draft.camera_uid else 0
+    uid, jpeg, image = pick_snapshot(slot)
     if uid != draft.camera_uid or image.shape[1::-1] != draft.frame_size:
-        raise ValueError("Camera 1 đã đổi sau khi chụp ảnh mẫu.")
+        raise ValueError(f"Camera {slot + 1} đã đổi sau khi chụp ảnh mẫu.")
     return draft, jpeg
 
 
@@ -1238,17 +1541,494 @@ async def save_sample_route(name: str):
 
 
 @app.get("/api/pick/samples/preview")
-def preview_sample_map():
-    uid, jpeg, vision, target = current_sample_target()
+def preview_sample_map(slot: int = 0, allow_multiple: bool = False, select_index: int | None = None):
+    slot = _validate_slot(slot)
+    uid, jpeg, vision, target = current_sample_target(
+        slot, allow_multiple=allow_multiple, select_index=select_index
+    )
     points = compatible_points(SampleStore(PICK_SAMPLE_DB), uid, vision.size)
     try:
         predicted = SampleMap(points, vision.size).predict(target["center_px"])
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
     return {
-        "frame_size": vision.size, "target": target, "predicted": predicted,
+        "slot": slot,
+        "camera_uid": uid,
+        "frame_size": vision.size,
+        "target": target,
+        "predicted": predicted,
         "jpeg": base64.b64encode(jpeg).decode("ascii"),
     }
+
+
+async def move_arm_smoothly(target_pose: list[int], stop_id: int) -> list[int]:
+    """Move all 6 servos safely to target_pose in <=14-deg synchronized segments while belt stays STOPPED."""
+    if len(target_pose) != 6 or any(not (0 <= int(a) <= 180) for a in target_pose):
+        raise ValueError("Tư thế mục tiêu phải gồm 6 góc từ 0° đến 180°.")
+    goal = [int(a) for a in target_pose]
+    current = await serial_mgr.read_pose()
+    check_arm_session(stop_id)
+
+    # 1. Move arm joints S0..S3 smoothly in <=14 deg segments via ARM:MOVE (keeps belt STOPPED).
+    max_delta_03 = max(abs(goal[j] - current[j]) for j in range(4))
+    if max_delta_03 > 0:
+        if serial_mgr.arm_capability == "ready":
+            segments = max(1, (max_delta_03 + 13) // 14)
+            start_03 = current[:4]
+            for seg in range(1, segments + 1):
+                check_arm_session(stop_id)
+                interp = [
+                    round(start_03[j] + (goal[j] - start_03[j]) * seg / segments)
+                    for j in range(4)
+                ]
+                waypoint = interp + current[4:]
+                if waypoint != current:
+                    cmd = "ARM:MOVE:" + ",".join(map(str, waypoint))
+                    try:
+                        current = await serial_mgr.read_pose(cmd, "ARM:DONE:", waypoint, timeout=10)
+                    except ValueError:
+                        serial_mgr.send("STOP")
+                        raise
+        else:
+            for j in range(4):
+                if current[j] != goal[j]:
+                    check_arm_session(stop_id)
+                    waypoint = current.copy()
+                    waypoint[j] = goal[j]
+                    try:
+                        current = await serial_mgr.read_pose(
+                            f"SERVO:{j}:{goal[j]}", expected=waypoint, timeout=8
+                        )
+                    except ValueError:
+                        serial_mgr.send("STOP")
+                        raise
+
+    # 2. Rotate wrist S4 if needed.
+    if current[4] != goal[4]:
+        check_arm_session(stop_id)
+        waypoint = current.copy()
+        waypoint[4] = goal[4]
+        try:
+            current = await serial_mgr.read_pose(f"SERVO:4:{goal[4]}", expected=waypoint, timeout=8)
+        except ValueError:
+            serial_mgr.send("STOP")
+            raise
+
+    # 3. Actuate gripper S5 last (once arm is stationary at waypoint).
+    if current[5] != goal[5]:
+        check_arm_session(stop_id)
+        waypoint = current.copy()
+        waypoint[5] = goal[5]
+        try:
+            current = await serial_mgr.read_pose(f"SERVO:5:{goal[5]}", expected=waypoint, timeout=8)
+        except ValueError:
+            serial_mgr.send("STOP")
+            raise
+
+    return current
+
+
+@app.post("/api/pick/move-pose")
+async def move_to_saved_pose(req: MovePoseReq):
+    """Safely move arm to a specified 6-servo pose or saved route pose while keeping belt STOPPED."""
+    pose = req.pose
+    if req.route:
+        if req.route not in ROUTE_NAMES:
+            raise HTTPException(400, "Tên tư thế tuyến không hợp lệ.")
+        routes = effective_routes(SampleStore(PICK_SAMPLE_DB))
+        if req.route not in routes:
+            raise HTTPException(409, f"Chưa lưu tư thế {req.route}.")
+        pose = routes[req.route]
+    if pose is None or len(pose) != 6:
+        raise HTTPException(400, "Cần truyền đủ 6 góc servo hoặc chọn một tư thế đã lưu.")
+    async with arm_session() as stop_id:
+        final_pose = await move_arm_smoothly(pose, stop_id)
+        return {"ok": True, "pose": final_pose}
+
+
+def _plan_single_pick_cycle(req: PickTestReq) -> dict[str, Any]:
+    slot = _validate_slot(req.slot)
+    uid, _, image = pick_snapshot(slot)
+    found = _locate_on_image(
+        uid,
+        image,
+        calibrated=(req.mode == "calibrated"),
+        detector=req.detector,
+        allow_multiple=True,
+        select_index=req.select_index,
+        decode_zone=(req.zone == "AUTO"),
+    )
+    if found.get("status") != "located":
+        raise HTTPException(
+            409,
+            f"Chưa định vị được vật hợp lệ trên Camera {slot + 1} (trạng thái: {found.get('status')}).",
+        )
+
+    zone = req.zone if req.zone != "AUTO" else (found.get("zone") or "ERROR")
+    if zone not in ZONES:
+        zone = "ERROR"
+
+    point_px = (
+        found["top_center_px"]
+        if req.use_top_center and "top_center_px" in found
+        else found["center_px"]
+    )
+    store = SampleStore(PICK_SAMPLE_DB)
+
+    if req.mode == "calibrated":
+        setup = pick_setup_from_disk(uid)
+        if setup is None or setup.camera_uid != uid:
+            raise HTTPException(409, f"Chưa lưu hiệu chuẩn 4 mốc cho Camera {slot + 1}.")
+        if "xy_mm" not in found:
+            found["xy_mm"] = PickVision(setup).to_mm(point_px)
+        needed = {
+            "transit", "closed", f"{zone}_above", f"{zone}_down",
+            *(f"pick_{c}_{lvl}" for c in range(4) for lvl in ("above", "down")),
+        }
+        missing = sorted(needed - setup.poses.keys())
+        if missing:
+            raise HTTPException(409, f"Còn thiếu tư thế hiệu chuẩn: {', '.join(missing)}.")
+        try:
+            above, down = interpolate_pick_poses(setup, found["xy_mm"])
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        routes = setup.poses
+        prediction = {"above_pose": above, "pose": down, "method": "calibrated_bilinear"}
+    else:
+        size = (image.shape[1], image.shape[0])
+        points = [
+            p
+            for p in compatible_points(store, uid, size)
+            if p.get("above_pose") and p["above_pose"][:5] != p["pose"][:5]
+        ]
+        try:
+            prediction = SampleMap(points, size).predict_with_fallback(point_px)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        if not prediction.get("above_pose"):
+            raise HTTPException(409, "Điểm mẫu được dùng thiếu tư thế phía trên vật.")
+        above, down = prediction["above_pose"][:5], prediction["pose"][:5]
+        if above == down:
+            raise HTTPException(409, "Tư thế phía trên và tư thế tiếp xúc gắp đang trùng nhau.")
+        routes = effective_routes(store)
+        needed = {"transit", "closed", f"{zone}_above", f"{zone}_down"}
+        missing = sorted(needed - routes.keys())
+        if missing:
+            raise HTTPException(
+                409,
+                f"Cần dạy trước các tư thế: {', '.join(missing)} (trong Bước 5 → Dạy tư thế trung chuyển & khay thả).",
+            )
+
+    if routes["transit"][5] == routes["closed"][5]:
+        raise HTTPException(409, "Góc mở kẹp tại transit phải khác góc đóng kẹp (closed).")
+    if routes[f"{zone}_above"][:5] == routes[f"{zone}_down"][:5]:
+        raise HTTPException(409, f"Tư thế trên và dưới của khay {zone} đang trùng nhau.")
+
+    if req.use_obb_rotate and "angle_deg" in found:
+        # Adjust S4 tool rotation around the interpolated wrist orientation.
+        rot = max(0, min(180, round(90 + float(found["angle_deg"]))))
+        above = [*above[:4], rot]
+        down = [*down[:4], rot]
+
+    steps = build_pick_steps(above, down, routes, zone)
+    return {
+        "slot": slot,
+        "camera_uid": uid,
+        "zone": zone,
+        "tracking_code": found.get("tracking_code"),
+        "target": found,
+        "prediction": prediction,
+        "transit_pose": list(routes["transit"]),
+        "steps": steps,
+    }
+
+
+@app.post("/api/pick/test-cycle")
+async def run_pick_test_cycle(req: PickTestReq):
+    """Dry-run or execute a safe stationary 10-step pick-and-place test (belt stays STOPPED)."""
+    plan = _plan_single_pick_cycle(req)
+    if req.dry_run:
+        return {"ok": True, "dry_run": True, **plan}
+
+    async with arm_session() as stop_id:
+        steps = plan["steps"]
+        pick_test_state.update(
+            running=True,
+            state="running",
+            message=f"Bắt đầu chu trình test gắp thả vào khay {plan['zone']}.",
+            step=0,
+            total_steps=len(steps),
+            step_label="Đưa tay về điểm trung chuyển",
+            zone=plan["zone"],
+            target=plan["target"],
+        )
+        try:
+            # First ensure arm starts from transit with gripper open.
+            await move_arm_smoothly(plan["transit_pose"], stop_id)
+            for item in steps:
+                pick_test_state.update(
+                    step=item["index"],
+                    step_label=item["label"],
+                    message=f"Bước {item['index']}/{len(steps)}: {item['label']}",
+                )
+                await move_arm_smoothly(item["pose"], stop_id)
+                await asyncio.sleep(0.15)
+            pick_test_state.update(
+                running=False,
+                state="done",
+                message=f"Hoàn tất chu trình gắp thả vào khay {plan['zone']}.",
+            )
+            return {"ok": True, "dry_run": False, **plan}
+        except ValueError as exc:
+            pick_test_state.update(
+                running=False,
+                state="fault",
+                message=str(exc),
+            )
+            raise
+
+
+@app.get("/api/pick/test-status")
+def get_pick_test_status():
+    return {
+        "pick_test": pick_test_state,
+        "pick_auto": pick_controller.status(),
+    }
+
+
+@app.post("/api/pick/auto/camera-trial")
+async def start_auto_camera_trial(req: AutoPickReq | None = None):
+    global auto_pick_slot
+    require_manual()
+    slot = _validate_slot(req.slot if req else 0)
+    if serial_mgr.belt_state != "STOPPED":
+        raise HTTPException(409, "Dừng băng chuyền trước khi chạy thử dừng theo camera.")
+    uid, _, image = pick_snapshot(slot)
+    vision = belt_background(uid)
+    if vision is None:
+        raise HTTPException(409, f"Chụp ảnh nền trống cho Camera {slot + 1} trước khi chạy thử.")
+    auto_pick_slot = slot
+    found = await asyncio.to_thread(vision.locate, image)
+    try:
+        pick_controller.start_camera_trial(vision, found)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return pick_controller.status()
+
+
+@app.post("/api/pick/auto/start")
+async def start_auto_pick(req: AutoPickReq | None = None):
+    global auto_pick_slot
+    require_manual()
+    slot = _validate_slot(req.slot if req else 0)
+    samples_mode = req.samples if req else True
+    if serial_mgr.taught_pose is not None:
+        raise HTTPException(409, "Chờ đọc xong tư thế servo.")
+    if serial_mgr.belt_state != "STOPPED":
+        raise HTTPException(409, "Dừng băng chuyền trước khi bật gắp thả tự động.")
+    auto_pick_slot = slot
+    if samples_mode:
+        uid, _, _, belt = sample_camera(slot)
+        store = SampleStore(PICK_SAMPLE_DB)
+        try:
+            pick_controller.start(
+                SamplePickVision(uid, belt, compatible_points(store, uid, belt.size), effective_routes(store))
+            )
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return pick_controller.status()
+    uid, _, image = pick_snapshot(slot)
+    setup = pick_setup_from_disk(uid)
+    if setup is None or setup.camera_uid != uid:
+        raise HTTPException(409, f"Chưa lưu hiệu chuẩn 4 mốc và tư thế cho Camera {slot + 1}.")
+    if problem := setup.motion_problem():
+        raise HTTPException(409, problem)
+    if (image.shape[1], image.shape[0]) != setup.frame_size:
+        raise HTTPException(409, "Độ phân giải camera đã đổi. Cần hiệu chuẩn lại.")
+    try:
+        pick_controller.start(PickVision(setup))
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return pick_controller.status()
+
+
+@app.post("/api/pick/auto/stop")
+async def stop_auto_pick():
+    serial_mgr.interrupt_arm()
+    pick_controller.stop()
+    return pick_controller.status()
+
+
+@app.get("/api/pick/auto/status")
+def get_auto_pick_status():
+    return pick_controller.status()
+
+
+def _run_detach_on_slot(
+    slot: int,
+    image: np.ndarray,
+    *,
+    detector: str = "hybrid",
+    use_tracker: bool = True,
+    rescue_crop: bool = True,
+    confirm_reads: int = 2,
+    max_attempts: int = 5,
+) -> dict[str, Any]:
+    uid = dual_cam.uids[slot]
+    belt_vis = belt_background(uid) if uid else None
+    setup = pick_setup_from_disk(uid) if uid else None
+    if setup is not None and setup.camera_uid != uid:
+        setup = None
+    tracker = detach_trackers[slot] if use_tracker else None
+    req_confirm = max(1, min(5, confirm_reads))
+    req_attempts = max(req_confirm, min(15, max_attempts))
+    result = analyze_detach_frame(
+        image,
+        belt_vision=belt_vis,
+        pick_setup=setup,
+        detector=detector,
+        tracker=tracker,
+        rescue_crop=rescue_crop,
+        confirm_reads=req_confirm,
+        max_attempts=req_attempts,
+    )
+    result["slot"] = slot
+    result["camera_uid"] = uid
+    return result
+
+
+@app.get("/api/detach/live")
+def detach_live(
+    slot: int = 0,
+    detector: Literal["hybrid", "yolo", "background"] = "hybrid",
+    after: float | None = None,
+    use_tracker: bool = True,
+    rescue_crop: bool = True,
+    confirm_reads: int = 2,
+    max_attempts: int = 5,
+):
+    slot = _validate_slot(slot)
+    jpeg, timestamp = dual_cam.latest_frame(slot)
+    if jpeg is None or time.time() - timestamp > 2.0:
+        return {"status": "offline", "slot": slot, "camera_uid": dual_cam.uids[slot]}
+    if after is not None and after == timestamp:
+        return {"status": "unchanged", "slot": slot, "frame_time": timestamp}
+    image = decode_jpeg(jpeg)
+    if image is None:
+        return {"status": "offline", "slot": slot, "camera_uid": dual_cam.uids[slot]}
+    result = _run_detach_on_slot(
+        slot,
+        image,
+        detector=detector,
+        use_tracker=use_tracker,
+        rescue_crop=rescue_crop,
+        confirm_reads=confirm_reads,
+        max_attempts=max_attempts,
+    )
+    result["frame_time"] = timestamp
+    return result
+
+
+@app.get("/api/detach/snapshot")
+def detach_snapshot(
+    slot: int = 0,
+    detector: Literal["hybrid", "yolo", "background"] = "hybrid",
+    use_tracker: bool = True,
+    rescue_crop: bool = True,
+    confirm_reads: int = 2,
+    max_attempts: int = 5,
+):
+    slot = _validate_slot(slot)
+    uid, jpeg, image = pick_snapshot(slot)
+    result = _run_detach_on_slot(
+        slot,
+        image,
+        detector=detector,
+        use_tracker=use_tracker,
+        rescue_crop=rescue_crop,
+        confirm_reads=confirm_reads,
+        max_attempts=max_attempts,
+    )
+    result["camera_uid"] = uid
+    result["jpeg"] = base64.b64encode(jpeg).decode("ascii")
+    return result
+
+
+@app.post("/api/detach/rescan/{track_id}")
+def detach_rescan(track_id: int, slot: int = 0):
+    slot = _validate_slot(slot)
+    if not detach_trackers[slot].rescan(track_id):
+        raise HTTPException(404, f"Không tìm thấy track #{track_id} trên Camera {slot + 1}.")
+    return {"ok": True, "slot": slot, "track_id": track_id}
+
+
+@app.post("/api/detach/reset")
+def detach_reset(slot: int | None = None):
+    if slot is None:
+        for tracker in detach_trackers:
+            tracker.reset()
+        return {"ok": True, "reset": "all"}
+    slot = _validate_slot(slot)
+    detach_trackers[slot].reset()
+    return {"ok": True, "reset": slot}
+
+
+def capture_store() -> RealCaptureStore:
+    return RealCaptureStore(DETACH_CAPTURE_DIR)
+
+
+@app.get("/api/detach-train/list")
+def detach_train_list(
+    category: str | None = None,
+    camera_tag: str | None = None,
+    limit: int = 300,
+):
+    return capture_store().list_items(
+        category=category or None,
+        camera_tag=camera_tag or None,
+        limit=limit,
+    )
+
+
+@app.post("/api/detach-train/capture")
+def detach_train_capture(req: DetachTrainCaptureReq):
+    slot = _validate_slot(req.slot)
+    uid, jpeg, image = pick_snapshot(slot)
+    store = capture_store()
+    record = store.save(
+        jpeg=jpeg,
+        frame_size=(image.shape[1], image.shape[0]),
+        slot=slot,
+        camera_uid=uid,
+        category=req.category,
+        subcategory=req.subcategory,
+        note=req.note,
+    )
+    summary = store.list_items(limit=1)
+    return {"ok": True, "item": record, "counts": summary["counts"], "storage_dir": summary["storage_dir"]}
+
+
+@app.get("/api/detach-train/image/{item_id}")
+def detach_train_image(item_id: str):
+    jpeg = capture_store().read_image(item_id)
+    if jpeg is None:
+        raise HTTPException(404, "Không tìm thấy ảnh đã chụp.")
+    return Response(jpeg, media_type="image/jpeg")
+
+
+@app.delete("/api/detach-train/item/{item_id}")
+def detach_train_delete(item_id: str):
+    store = capture_store()
+    if not store.delete_item(item_id):
+        raise HTTPException(404, "Không tìm thấy ảnh cần xóa.")
+    return {"ok": True, "counts": store.list_items(limit=1)["counts"]}
+
+
+@app.delete("/api/detach-train/clear")
+def detach_train_clear(category: str | None = None, camera_tag: str | None = None):
+    store = capture_store()
+    removed = store.clear(category=category or None, camera_tag=camera_tag or None)
+    return {"ok": True, "removed": removed, "counts": store.list_items(limit=1)["counts"]}
 
 
 def mjpeg_generator(slot_id: int):

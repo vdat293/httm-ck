@@ -7,6 +7,9 @@
   const depth = el("pickDepth");
   const light = el("pickLight");
   const notice = el("pickNotice");
+  const slotSelect = el("pickCamSlot");
+  const detectorSelect = el("pickDetector");
+  const multiToggle = el("pickAllowMultiple");
 
   const errors = {
     size_changed: "Độ phân giải đã đổi. Chụp lại ảnh nền và chọn lại các góc.",
@@ -14,20 +17,28 @@
     multiple: "Thấy nhiều vật trong vùng gắp.",
     edge: "Vật chạm mép vùng gắp.",
     no_top: "Không xác định được một mặt nắp sáng.",
-    no_background: "Chụp ảnh băng chuyền trống để bật nhận diện vật thể.",
+    no_background: "Chụp ảnh băng chuyền trống để bật tách nền (hoặc chọn bộ định vị YOLO-OBB).",
+    model_unavailable: "Chưa có trọng số YOLO-OBB định vị vật (ai_training/weights/parcel_locator_obb.pt).",
     scene_changed: "Ảnh đã thay đổi nhiều. Chụp lại nền trống nếu camera hoặc ánh sáng đã đổi.",
     partial: "Vật đang ở mép ảnh · chờ thấy trọn vật.",
   };
+
+  let slot = 0;
+  let camerasBySlot = {};
   let draft = { points: [] };
   let points = [];
   let marking = false;
   let loaded = false;
   let dirty = false;
   let busy = false;
+  let liveRunning = false;
+  let liveTimer = null;
+  let liveLastTime = null;
   let camera = null;
   let hardware = {};
   let summary = null;
   let summaryPending = false;
+  let parcelObbReady = false;
   let cursor = null;
   const markNames = ["gốc (0, 0)", "góc +X (cạnh chiều rộng)", "góc đối diện (X, Y)", "góc +Y (cạnh chiều sâu)"];
 
@@ -49,6 +60,10 @@
     notice.classList.toggle("error", error);
   }
 
+  function activeSlotName() {
+    return "Camera " + (slot + 1);
+  }
+
   function updateControls() {
     const online = loaded && camera?.active;
     const draftMatches = draft.camera_uid === camera?.uid;
@@ -58,23 +73,37 @@
     const calibrated = sameDevice && !wrongSize;
     const waitingBelt = hardware.connected && hardware.belt_state !== "STOPPED";
     const hasSize = width.valueAsNumber > 0 && depth.valueAsNumber > 0;
+    const canLocate = online && !busy && !marking && (
+      background || (calibrated && !dirty) || parcelObbReady || detectorSelect?.value === "yolo"
+    );
     el("pickBackground").disabled = !online || busy || marking || waitingBelt;
+    if (el("pickAutoBelt")) el("pickAutoBelt").disabled = !online || busy || marking || waitingBelt;
     el("pickMark").disabled = !online || busy || marking || !draftMatches || !draft.background;
     el("pickSave").disabled = !online || busy || marking || !draftMatches || draft.points.length !== 4 || !hasSize;
-    el("pickPreview").disabled = !online || busy || marking || !(background || (calibrated && !dirty));
+    el("pickPreview").disabled = !canLocate;
+    if (el("pickLiveToggle")) {
+      el("pickLiveToggle").disabled = !canLocate && !liveRunning;
+      el("pickLiveToggle").textContent = liveRunning ? "Dừng theo dõi liên tục" : "Theo dõi liên tục";
+      el("pickLiveToggle").setAttribute("aria-pressed", String(liveRunning));
+    }
     el("pickCancelMark").hidden = !marking;
     canvas.tabIndex = marking ? 0 : -1;
     setText("readyPick", calibrated ? "Đã lưu 4 mốc mm" : sameDevice && wrongSize ? "Cần chọn lại mốc · ảnh đổi cỡ"
-      : summary?.calibration_camera_uid ? "Mốc mm thuộc camera khác" : summary ? "Chưa hiệu chuẩn" : "Chờ cấu hình", calibrated ? "ok" : "warn");
-    setText("pickGate", !loaded ? "Đang tải cấu hình định vị." : !online ? "Bật Camera 1 và chờ có hình."
-      : busy ? "Đang xử lý ảnh." : marking ? "Chọn đủ bốn mốc trên ảnh hoặc hủy lượt chọn."
+      : background ? "Đã có nền · " + activeSlotName() : summary ? "Chưa hiệu chuẩn" : "Chờ cấu hình",
+      calibrated || background ? "ok" : "warn");
+    setText("pickGate", !loaded ? "Đang tải cấu hình định vị."
+      : !online ? "Bật " + activeSlotName() + " ở Bước 1 và chờ có hình."
+      : busy ? "Đang xử lý ảnh."
+      : marking ? "Chọn đủ bốn mốc trên ảnh hoặc hủy lượt chọn."
       : waitingBelt ? "Dừng băng chuyền để chụp nền trống."
-      : background || (calibrated && !dirty) ? "Có nền để thử định vị." : "Chụp nền trống để bật thử định vị.");
+      : background || (calibrated && !dirty) ? activeSlotName() + " sẵn sàng định vị" + (parcelObbReady ? " · YOLO-OBB đã sẵn sàng." : ".")
+      : parcelObbReady ? "Chưa có nền cho " + activeSlotName() + " · có thể dùng YOLO-OBB ngay hoặc chụp nền trống."
+      : "Chụp nền trống cho " + activeSlotName() + " để bật thử định vị.");
     setText("pickMarkStatus", marking ? "Đang chọn mốc " + (points.length + 1) + "/4 · " +
       markNames[points.length] + ". Bấm trên ảnh hoặc dùng phím mũi tên và Enter."
-      : !online ? "Cần Camera 1 online." : !draftMatches || !draft.background ? "Chụp nền của Camera 1 trước khi chọn mốc."
+      : !online ? "Cần " + activeSlotName() + " online." : !draftMatches || !draft.background ? "Chụp nền của " + activeSlotName() + " trước khi chọn mốc."
       : "Chọn các góc theo thứ tự trên sơ đồ.");
-    setText("pickSaveStatus", !online ? "Cần Camera 1 online."
+    setText("pickSaveStatus", !online ? "Cần " + activeSlotName() + " online."
       : marking || !draftMatches || draft.points.length !== 4 ? "Chọn đủ 4 mốc."
       : !hasSize ? "Nhập chiều rộng và chiều sâu lớn hơn 0."
       : dirty ? "Có thay đổi chờ lưu." : "");
@@ -82,9 +111,16 @@
 
   function showResult(target) {
     const located = target?.status === "located";
+    const objects = target?.objects || [];
     const coordinates = (point, decimals, unit) => point ? "(" + point.map(value => value.toFixed(decimals)).join(", ") + ") " + unit : "—";
-    setText("pickResultStatus", !target ? "Chưa thử định vị" : located ? "Đã tìm thấy một vật" : errors[target.status] || "Chưa xác định được vật.", located ? "ok" : target ? "warn" : "");
-    setText("pickResultPixels", coordinates(target?.center_px, 0, "px"));
+    const statusText = !target ? "Chưa thử định vị"
+      : located ? (objects.length > 1 ? `Đã định vị ${objects.length} vật · chọn vật #${(target.selected_index ?? 0) + 1}` : "Đã tìm thấy một vật")
+      : errors[target.status] || "Chưa xác định được vật.";
+    setText("pickResultStatus", statusText, located ? "ok" : target ? "warn" : "");
+    setText("pickResultDetector", target?.detector === "yolo_obb" ? "YOLO11n-OBB" : target?.detector === "background" ? "Tách nền chống bóng" : "—");
+    setText("pickResultPixels", coordinates(target?.center_px, 1, "px"));
+    setText("pickResultTop", coordinates(target?.top_center_px, 1, "px"));
+    setText("pickResultAngle", target?.angle_deg != null ? target.angle_deg.toFixed(1) + "°" : "—");
     setText("pickResultMm", coordinates(target?.xy_mm, 1, "mm"));
     const zone = el("pickResultZone");
     if (target?.zone) setZoneBadge(zone, target.zone);
@@ -92,19 +128,68 @@
       zone.className = "";
       zone.textContent = "—";
     }
+    const list = el("pickObjectList");
+    if (list) {
+      list.replaceChildren(...objects.map((obj, idx) => {
+        const item = document.createElement("li");
+        const selected = target?.selected_index === idx;
+        const head = document.createElement("div");
+        head.className = "card-head";
+        const title = document.createElement("strong");
+        title.textContent = `Vật #${idx + 1}${selected ? " (Đang chọn)" : ""} · tâm ${coordinates(obj.center_px, 0, "px")}`;
+        const badge = document.createElement("span");
+        if (obj.zone) setZoneBadge(badge, obj.zone);
+        else {
+          badge.className = "badge " + (obj.partial ? "warn" : "ok");
+          badge.textContent = obj.partial ? "Chạm mép" : (obj.parcel_class || "Hợp lệ");
+        }
+        head.append(title, badge);
+        const meta = document.createElement("small");
+        const parts = [];
+        if (obj.top_center_px) parts.push("Nắp: " + coordinates(obj.top_center_px, 0, "px"));
+        if (obj.angle_deg != null) parts.push("OBB: " + obj.angle_deg.toFixed(1) + "°");
+        if (obj.xy_mm) parts.push("mm: " + coordinates(obj.xy_mm, 1, "mm"));
+        if (obj.tracking_code) parts.push("Mã: " + obj.tracking_code);
+        if (obj.confidence != null) parts.push("Conf: " + (obj.confidence * 100).toFixed(0) + "%");
+        meta.textContent = parts.join(" · ");
+        item.append(head, meta);
+        return item;
+      }));
+    }
+  }
+
+  async function loadSavedSetup() {
+    try {
+      const saved = await request("/api/pick/setup?slot=" + slot);
+      if (saved) {
+        draft = saved;
+        width.value = draft.width_mm;
+        depth.value = draft.depth_mm;
+        light.checked = draft.light_top;
+        dirty = false;
+      } else {
+        draft = { points: [] };
+        dirty = false;
+      }
+    } catch {
+      draft = { points: [] };
+    } finally {
+      loaded = true;
+    }
   }
 
   async function refreshSummary() {
     if (summaryPending) return;
     summaryPending = true;
     try {
-      summary = await request("/api/pick/setup?summary=true");
+      summary = await request("/api/pick/setup?summary=true&slot=" + slot);
+      parcelObbReady = !!summary?.parcel_obb_ready;
     } catch {
       summary = null;
     } finally {
       summaryPending = false;
       updateControls();
-      window.updateSampleVision?.(camera, summary);
+      window.updateSampleVision?.(camera, summary, slot);
     }
   }
 
@@ -126,19 +211,20 @@
     const ctx = canvas.getContext("2d");
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     const scale = canvas.width / 640;
-    function line(vertices, color, close) {
+    function line(vertices, color, close, widthPx = 2.5) {
       if (!vertices?.length) return;
       ctx.beginPath();
       ctx.moveTo(...vertices[0]);
       vertices.slice(1).forEach(point => ctx.lineTo(...point));
       if (close) ctx.closePath();
       ctx.strokeStyle = color;
-      ctx.lineWidth = 2.5 * scale;
+      ctx.lineWidth = widthPx * scale;
       ctx.stroke();
     }
 
-    line(points, "#38bdf8", points.length === 4);
-    ctx.font = "bold " + Math.round(15 * scale) + "px system-ui";
+    const quadPts = points.length ? points : (summary?.background_points || []);
+    line(quadPts, "#38bdf8", quadPts.length === 4, 2);
+    ctx.font = "bold " + Math.round(14 * scale) + "px system-ui";
     points.forEach(([x, y], i) => {
       ctx.fillStyle = "#38bdf8";
       ctx.beginPath();
@@ -152,20 +238,40 @@
       line([[x - span, y], [x + span, y]], "#facc15", false);
       line([[x, y - span], [x, y + span]], "#facc15", false);
     }
-    if (["partial", "edge"].includes(target?.status) && target.bbox) {
-      const [left, top, right, bottom] = target.bbox;
-      ctx.setLineDash([7 * scale, 5 * scale]);
-      line([[left, top], [right, top], [right, bottom], [left, bottom]], "#facc15", true);
-      ctx.setLineDash([]);
-    }
-    if (target?.status !== "located") return;
-    const [x, y] = target.center_px;
-    const tick = 10 * scale;
-    const box = target.bbox;
-    line(box ? [[box[0], box[1]], [box[2], box[1]], [box[2], box[3]], [box[0], box[3]]]
-             : target.outline, "#4ade80", true);
-    line([[x - tick, y], [x + tick, y]], "#facc15", false);
-    line([[x, y - tick], [x, y + tick]], "#facc15", false);
+
+    const objects = target?.objects || (target?.bbox ? [target] : []);
+    objects.forEach((obj, idx) => {
+      const isSelected = target?.status === "located" && (target.selected_index == null || target.selected_index === idx);
+      const isEdge = obj.partial || ["partial", "edge"].includes(obj.status);
+      if (obj.bbox) {
+        const [left, top, right, bottom] = obj.bbox;
+        if (isEdge) ctx.setLineDash([7 * scale, 5 * scale]);
+        line([[left, top], [right, top], [right, bottom], [left, bottom]],
+          isEdge ? "#facc15" : (isSelected ? "#4ade80" : "#94a3b8"), true, isSelected ? 2.5 : 1.8);
+        ctx.setLineDash([]);
+        const tag = "#" + (idx + 1) + (obj.zone ? " " + obj.zone : "") + (obj.angle_deg != null ? " " + obj.angle_deg.toFixed(0) + "°" : "");
+        ctx.fillStyle = "rgba(8, 15, 27, 0.78)";
+        ctx.fillRect(left, Math.max(0, top - 20 * scale), Math.max(54, tag.length * 8.2) * scale, 19 * scale);
+        ctx.fillStyle = isSelected ? "#5ee9ad" : "#e2e8f0";
+        ctx.fillText(tag, left + 4 * scale, Math.max(14 * scale, top - 5 * scale));
+      }
+      if (obj.obb?.length === 4) {
+        line(obj.obb, "#7ddbf4", true, 1.5);
+      }
+      if (obj.center_px) {
+        const [x, y] = obj.center_px;
+        const tick = 9 * scale;
+        line([[x - tick, y], [x + tick, y]], "#facc15", false, 2.2);
+        line([[x, y - tick], [x, y + tick]], "#facc15", false, 2.2);
+      }
+      if (obj.top_center_px) {
+        const [tx, ty] = obj.top_center_px;
+        ctx.fillStyle = "#f472b6";
+        ctx.beginPath();
+        ctx.arc(tx, ty, 5 * scale, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    });
   }
 
   async function showFrame(snapshot, target, markingFrame = false) {
@@ -183,9 +289,11 @@
       snapshot.frame_size.every((size, index) => size === draft.frame_size[index]);
   }
 
-  el("pickBackground").onclick = () => run(async () => {
+  async function captureBackground(autoBelt = false) {
     const snapshot = await request("/api/pick/background", "POST", {
-      points: draft.points.length === 4 ? draft.points : null,
+      slot,
+      auto_belt: autoBelt,
+      points: !autoBelt && draft.points.length === 4 ? draft.points : null,
       camera_uid: draft.camera_uid || null,
       frame_size: draft.frame_size || null,
     });
@@ -197,15 +305,20 @@
     draft.background = snapshot.jpeg;
     points = draft.points;
     dirty = true;
+    await refreshSummary();
     await showFrame(snapshot);
     showResult();
-    await refreshSummary();
-    showNotice("Đã chụp nền. Đặt một vật vào khung rồi bấm Thử định vị.");
-  });
+    showNotice(autoBelt
+      ? `Đã chụp nền và tự nhận vùng băng chuyền cho ${activeSlotName()}.`
+      : `Đã chụp nền cho ${activeSlotName()}. Đặt vật vào khung rồi bấm Thử định vị.`);
+  }
+
+  el("pickBackground").onclick = () => run(() => captureBackground(false));
+  if (el("pickAutoBelt")) el("pickAutoBelt").onclick = () => run(() => captureBackground(true));
 
   el("pickMark").onclick = () => run(async () => {
     if (!draft.background) throw new Error("Chụp nền trống trước.");
-    const markFrame = await request("/api/pick/frame");
+    const markFrame = await request("/api/pick/frame?slot=" + slot);
     if (!sameCamera(markFrame)) throw new Error("Camera đã đổi. Chụp lại nền trống trước.");
     points = [];
     cursor = markFrame.frame_size.map(size => Math.floor(size / 2));
@@ -279,56 +392,107 @@
       throw new Error("Cần ảnh nền, đủ 4 góc và kích thước X/Y lớn hơn 0.");
     }
     const setup = { ...draft, width_mm: +width.value, depth_mm: +depth.value, light_top: light.checked };
-    await request("/api/pick/setup", "POST", setup);
+    await request("/api/pick/setup?slot=" + slot, "POST", setup);
     draft = setup;
     dirty = false;
     await refreshSummary();
-    showNotice("Đã lưu hiệu chuẩn. Bấm Thử định vị để kiểm tra tọa độ theo mm.");
+    showNotice("Đã lưu hiệu chuẩn cho " + activeSlotName() + ". Bấm Thử định vị để kiểm tra tọa độ theo mm.");
   });
 
-  el("pickPreview").onclick = () => run(async () => {
+  async function fetchAndShowLocate() {
     const size = summary?.background_frame_size;
     const useCalibration = !dirty && !!draft.camera_uid && draft.camera_uid === camera?.uid &&
       (!size || draft.frame_size.every((dimension, axis) => dimension === size[axis]));
-    const snapshot = await request("/api/pick/frame?locate=true&calibrated=" + useCalibration);
+    const detector = detectorSelect?.value || "auto";
+    const allowMultiple = multiToggle ? multiToggle.checked : true;
+    const url = `/api/pick/frame?slot=${slot}&locate=true&calibrated=${useCalibration}&detector=${encodeURIComponent(detector)}&allow_multiple=${allowMultiple}`;
+    const snapshot = await request(url);
     points = useCalibration && sameCamera(snapshot) ? draft.points : [];
     const { target } = snapshot;
     await showFrame(snapshot, target);
     showResult(target);
     showNotice("");
-  });
+  }
 
+  el("pickPreview").onclick = () => run(fetchAndShowLocate);
+
+  function stopLive() {
+    liveRunning = false;
+    if (liveTimer) {
+      clearTimeout(liveTimer);
+      liveTimer = null;
+    }
+    updateControls();
+  }
+
+  async function liveStep() {
+    if (!liveRunning) return;
+    try {
+      if (!document.hidden && !busy && !marking && camera?.active) {
+        await fetchAndShowLocate();
+      }
+    } catch (err) {
+      showNotice(err.message, true);
+    } finally {
+      if (liveRunning) liveTimer = setTimeout(liveStep, 450);
+    }
+  }
+
+  if (el("pickLiveToggle")) {
+    el("pickLiveToggle").onclick = () => {
+      if (liveRunning) {
+        stopLive();
+      } else {
+        liveRunning = true;
+        updateControls();
+        liveStep();
+      }
+    };
+  }
+
+  if (slotSelect) {
+    slotSelect.onchange = () => {
+      stopLive();
+      slot = Number(slotSelect.value) || 0;
+      camera = camerasBySlot[String(slot)] || null;
+      if (marking) cancelMark();
+      frame.hidden = true;
+      showResult();
+      loadSavedSetup().then(refreshSummary);
+    };
+  }
+  if (detectorSelect) detectorSelect.onchange = updateControls;
+
+  window.getPickSlot = () => slot;
   window.updatePickHardware = serial => {
     hardware = serial;
     updateControls();
   };
 
-  window.updatePickCamera = info => {
+  window.updatePickCameras = (cams, obbReady) => {
+    camerasBySlot = cams || {};
+    if (obbReady !== undefined) parcelObbReady = !!obbReady;
+    const info = camerasBySlot[String(slot)] || null;
     const changed = camera?.uid !== info?.uid;
     camera = info;
     if (changed) {
+      stopLive();
       if (marking) cancelMark();
       frame.hidden = true;
       showResult();
-      refreshSummary();
+      loadSavedSetup().then(refreshSummary);
+    } else {
+      updateControls();
+      window.updateSampleVision?.(camera, summary, slot);
     }
-    updateControls();
-    window.updateSampleVision?.(camera, summary);
   };
 
-  run(async () => {
-    try {
-      const saved = await request("/api/pick/setup");
-      if (saved) {
-        draft = saved;
-        width.value = draft.width_mm;
-        depth.value = draft.depth_mm;
-        light.checked = draft.light_top;
-      }
-    } finally {
-      loaded = true;
+  window.updatePickCamera = info => {
+    if (slot === 0 && !camerasBySlot["0"]) {
+      window.updatePickCameras({ "0": info }, parcelObbReady);
     }
-  });
-  refreshSummary();
+  };
+
+  run(loadSavedSetup).then(refreshSummary);
   setInterval(refreshSummary, 8000);
 })();

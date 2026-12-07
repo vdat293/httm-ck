@@ -4,6 +4,7 @@
   const image = el("sampleImage");
   const frame = el("sampleFrame");
   let points = [];
+  let routes = {};
   let draft = null;
   let displayed = null;
   let completed = false;
@@ -14,9 +15,29 @@
   let hardware = {};
   let camera = null;
   let summary = null;
+  let slot = 0;
+  let autoState = { active: false, state: "idle", message: "" };
+  let testState = { running: false, state: "idle", message: "Sẵn sàng thử gắp thả." };
 
-  async function request(route, method = "GET") {
-    const response = await fetch("/api/pick/" + route, { method, cache: "no-store" });
+  const ROUTE_DEFS = [
+    ["transit", "Trung chuyển (kẹp MỞ)"],
+    ["closed", "Góc đóng kẹp (lấy S5)"],
+    ["BAC_above", "Khay BAC · Phía trên"],
+    ["BAC_down", "Khay BAC · Điểm thả"],
+    ["TRUNG_above", "Khay TRUNG · Phía trên"],
+    ["TRUNG_down", "Khay TRUNG · Điểm thả"],
+    ["NAM_above", "Khay NAM · Phía trên"],
+    ["NAM_down", "Khay NAM · Điểm thả"],
+    ["ERROR_above", "Khay ERROR · Phía trên"],
+    ["ERROR_down", "Khay ERROR · Điểm thả"],
+  ];
+
+  async function request(route, method = "GET", body) {
+    const response = await fetch("/api/pick/" + route, {
+      method,
+      cache: "no-store",
+      ...(body !== undefined ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}),
+    });
     const result = await response.json();
     if (!response.ok) {
       const detail = Array.isArray(result.detail) ? result.detail[0]?.msg : result.detail;
@@ -41,12 +62,16 @@
       point.frame_size.every((size, axis) => size === frameSize[axis]) ? [{ point, index }] : []);
   }
 
+  function camLabel() {
+    return "Camera " + (slot + 1);
+  }
+
   function update() {
     const size = summary?.camera_uid === camera?.uid ? summary?.background_frame_size : null;
     const compatible = compatiblePoints(camera?.uid, size);
-    const visionGate = !camera?.active ? "Bật Camera 1 và chờ có ảnh."
+    const visionGate = !camera?.active ? `Bật ${camLabel()} và chờ có ảnh.`
       : !summary ? "Chờ dữ liệu cấu hình định vị."
-      : !size ? "Chụp nền trống ở Bước 2." : "";
+      : !size ? `Chụp nền trống cho ${camLabel()} ở Bước 2.` : "";
     const motionGate = !hardware.connected ? "Kết nối ESP32 để dạy điểm."
       : !hardware.uart_live ? "Chờ ESP32 phản hồi qua UART."
       : hardware.belt_state !== "STOPPED" ? "Dừng băng chuyền ở Bước 3 và chờ xác nhận STOPPED." : "";
@@ -59,10 +84,10 @@
     el("sampleList").querySelectorAll("button").forEach(button => { button.disabled = !loaded || busy; });
     const previewGate = !loaded ? "Đang tải điểm mẫu." : busy ? "Đang xử lý."
       : draft ? "Lưu hoặc hủy bản nháp trước khi xem trước."
-      : visionGate || (compatible.length < 3 ? "Cần ít nhất 3 điểm cùng Camera 1 và kích thước ảnh." : "");
+      : visionGate || (compatible.length < 3 ? `Cần ít nhất 3 điểm cùng ${camLabel()} và kích thước ảnh.` : "");
     el("samplePreview").disabled = !!previewGate;
     setText("samplePreviewGate", previewGate);
-    setText("sampleGate", gate || (step === 0 ? "Đặt vật rồi bấm Chụp vật để bắt đầu."
+    setText("sampleGate", gate || (step === 0 ? `Đặt vật dưới ${camLabel()} rồi bấm Chụp vật để bắt đầu.`
       : step === 1 ? "Đưa kẹp đến phía trên vật và lưu tư thế để mở khóa bước 3."
       : "Hạ kẹp tới điểm tiếp xúc rồi lưu. Có thể ghi lại tư thế phía trên nếu cần."), gate ? "warn" : "");
     setText("sampleDraftStatus", draft ? "Bản nháp " + coordinates(draft.target.center_px) + " · " +
@@ -82,6 +107,21 @@
       count < 3 ? "Chưa đủ ≥3 điểm" : "Chờ nền để đối chiếu") : compatible.length < 3
       ? compatible.length + " phù hợp, cần ≥3" : compatible.length + " phù hợp · đủ số lượng"),
       size && compatible.length >= 3 ? "ok" : "warn");
+
+    // Route table & pick test buttons
+    const canMove = !busy && !motionGate && !autoState.active && !testState.running;
+    const routeBody = el("routeTableBody");
+    if (routeBody) {
+      routeBody.querySelectorAll("button[data-route-save]").forEach(btn => { btn.disabled = !canMove; });
+      routeBody.querySelectorAll("button[data-route-go]").forEach(btn => {
+        btn.disabled = !canMove || !routes[btn.dataset.routeGo];
+      });
+    }
+    if (el("pickDryRun")) el("pickDryRun").disabled = busy || !camera?.active;
+    if (el("pickRunOnce")) el("pickRunOnce").disabled = !canMove || !camera?.active;
+    if (el("pickCameraTrial")) el("pickCameraTrial").disabled = !canMove || !camera?.active || !size;
+    if (el("pickAutoStart")) el("pickAutoStart").disabled = !canMove || !camera?.active || !size;
+    if (el("pickAutoStop")) el("pickAutoStop").disabled = !hardware.connected;
   }
 
   async function run(task) {
@@ -93,10 +133,145 @@
       await task();
     } catch (error) {
       notice(error.message, true);
+      setText("pickTestStatus", error.message, "err");
     } finally {
       busy = false;
       update();
     }
+  }
+
+  function renderRoutes() {
+    const body = el("routeTableBody");
+    if (!body) return;
+    let savedCount = 0;
+    body.replaceChildren(...ROUTE_DEFS.map(([name, desc]) => {
+      const pose = routes[name];
+      if (pose) savedCount += 1;
+      const tr = document.createElement("tr");
+      const tdName = document.createElement("th");
+      tdName.scope = "row";
+      tdName.textContent = name;
+      const tdDesc = document.createElement("td");
+      tdDesc.textContent = desc;
+      const tdPose = document.createElement("td");
+      tdPose.textContent = pose ? pose.map(a => a + "°").join(", ") : "Chưa lưu";
+      if (!pose) tdPose.className = "muted";
+      const tdActions = document.createElement("td");
+      const wrap = document.createElement("div");
+      wrap.className = "row";
+      const saveBtn = document.createElement("button");
+      saveBtn.type = "button";
+      saveBtn.textContent = "Lưu góc hiện tại";
+      saveBtn.dataset.routeSave = name;
+      saveBtn.onclick = () => run(async () => {
+        const res = await request("samples/route/" + encodeURIComponent(name), "POST");
+        routes[name] = res.pose;
+        renderRoutes();
+        notice(`Đã lưu tư thế ${name}: ${res.pose.join(", ")}°.`);
+      });
+      const goBtn = document.createElement("button");
+      goBtn.type = "button";
+      goBtn.textContent = "Đi tới";
+      goBtn.dataset.routeGo = name;
+      goBtn.onclick = () => run(async () => {
+        setText("pickTestStatus", `Đang di chuyển mượt tới tư thế ${name}…`);
+        const res = await request("move-pose", "POST", { route: name });
+        setText("pickTestStatus", `Đã tới tư thế ${name}: ${res.pose.join(", ")}° (băng chuyền STOPPED).`, "ok");
+      });
+      wrap.append(saveBtn, goBtn);
+      tdActions.append(wrap);
+      tr.append(tdName, tdDesc, tdPose, tdActions);
+      return tr;
+    }));
+    if (el("routeCount")) el("routeCount").textContent = `${savedCount}/${ROUTE_DEFS.length}`;
+    update();
+  }
+
+  function renderPlan(plan) {
+    const box = el("pickPlanBox");
+    const tbody = el("pickPlanRows");
+    if (!box || !tbody) return;
+    if (!plan?.steps?.length) {
+      box.hidden = true;
+      return;
+    }
+    tbody.replaceChildren(...plan.steps.map(item => {
+      const tr = document.createElement("tr");
+      const cells = [String(item.index), item.label, ...item.pose.map(a => a + "°")];
+      cells.forEach(text => {
+        const td = document.createElement("td");
+        td.textContent = text;
+        tr.append(td);
+      });
+      return tr;
+    }));
+    box.hidden = false;
+  }
+
+  function buildTestPayload(dryRun) {
+    return {
+      slot,
+      mode: el("pickTestMode")?.value || "samples",
+      zone: el("pickTestZone")?.value || "AUTO",
+      detector: el("pickTestDetector")?.value || "auto",
+      dry_run: dryRun,
+      use_top_center: !!el("pickTestTopCenter")?.checked,
+      use_obb_rotate: !!el("pickTestObbRotate")?.checked,
+    };
+  }
+
+  if (el("pickDryRun")) {
+    el("pickDryRun").onclick = () => run(async () => {
+      const plan = await request("test-cycle", "POST", buildTestPayload(true));
+      renderPlan(plan);
+      const center = plan.target?.center_px ? coordinates(plan.target.center_px) : "—";
+      setText(
+        "pickTestStatus",
+        `[Dry-run OK] ${camLabel()} · tâm ${center} · khay ${plan.zone}${plan.tracking_code ? " (" + plan.tracking_code + ")" : ""} · ${plan.steps.length} bước sẵn sàng.`,
+        "ok",
+      );
+    });
+  }
+
+  if (el("pickRunOnce")) {
+    el("pickRunOnce").onclick = () => run(async () => {
+      const preview = await request("test-cycle", "POST", buildTestPayload(true));
+      renderPlan(preview);
+      const ok = window.confirm(
+        `Chạy thật chu trình gắp thả 10 bước vào khay ${preview.zone}?\n` +
+        `Tâm vật: ${coordinates(preview.target.center_px)} · Băng chuyền sẽ giữ STOPPED.\n` +
+        `Đảm bảo vùng cánh tay thông thoáng trước khi bấm OK.`
+      );
+      if (!ok) return;
+      setText("pickTestStatus", `Đang chạy chu trình test gắp thả vào khay ${preview.zone}…`, "warn");
+      const res = await request("test-cycle", "POST", buildTestPayload(false));
+      renderPlan(res);
+      setText("pickTestStatus", `Hoàn tất chu trình gắp thả vào khay ${res.zone}!`, "ok");
+    });
+  }
+
+  if (el("pickCameraTrial")) {
+    el("pickCameraTrial").onclick = () => run(async () => {
+      const res = await request("auto/camera-trial", "POST", { slot, samples: true });
+      setText("pickTestStatus", res.message || "Đã bật chạy thử dừng băng chuyền bằng camera.");
+    });
+  }
+
+  if (el("pickAutoStart")) {
+    el("pickAutoStart").onclick = () => run(async () => {
+      const samplesMode = (el("pickTestMode")?.value || "samples") === "samples";
+      const ok = window.confirm("Bật chế độ gắp thả tự động có chạy băng chuyền? Đảm bảo tay đang ở đúng tư thế transit.");
+      if (!ok) return;
+      const res = await request("auto/start", "POST", { slot, samples: samplesMode });
+      setText("pickTestStatus", res.message || "Đã bật chế độ gắp thả tự động.", "ok");
+    });
+  }
+
+  if (el("pickAutoStop")) {
+    el("pickAutoStop").onclick = () => run(async () => {
+      const res = await request("auto/stop", "POST");
+      setText("pickTestStatus", res.message || "Đã gửi lệnh dừng.");
+    });
   }
 
   function convexHull(vertices) {
@@ -242,7 +417,7 @@
       photo.append(picture);
       const details = document.createElement("div");
       const title = document.createElement("strong");
-      title.textContent = "Điểm " + (index + 1) + " · " + coordinates(point.center_px);
+      title.textContent = "Điểm " + (index + 1) + " · " + coordinates(point.center_px) + " · cam " + point.camera_uid.slice(-6);
       const badge = document.createElement("span");
       badge.className = "badge " + (point.above_pose ? "ok" : "warn");
       badge.textContent = point.above_pose ? "Có tư thế phía trên" : "Thiếu tư thế phía trên";
@@ -296,6 +471,10 @@
         renderList();
         drawMap();
       }
+      if (!loaded || JSON.stringify(result.routes) !== JSON.stringify(routes)) {
+        routes = result.routes || {};
+        renderRoutes();
+      }
       loaded = true;
     } finally {
       if (version === refreshVersion) {
@@ -308,8 +487,8 @@
   el("sampleCapture").onclick = () => run(async () => {
     completed = false;
     const uid = camera.uid;
-    const captured = await request("samples/capture", "POST");
-    if (camera?.uid !== uid) throw new Error("Camera 1 đã đổi. Chụp lại vật.");
+    const captured = await request("samples/capture?slot=" + slot, "POST");
+    if (camera?.uid !== uid) throw new Error(camLabel() + " đã đổi. Chụp lại vật.");
     draft = captured;
     await render(captured, uid);
     notice("Đã chụp ảnh sạch. Đưa kẹp tới tư thế phía trên.");
@@ -345,14 +524,13 @@
     const uid = camera.uid;
     clearMap();
     try {
-      const result = await request("samples/preview");
+      const result = await request("samples/preview?slot=" + slot + "&allow_multiple=true");
       await render(result, uid);
       notice(result.predicted.above_pose ? "Đã tính hai tư thế từ các điểm được tô sáng."
         : "Đã tính tư thế gắp. Một hoặc nhiều điểm được dùng thiếu tư thế phía trên.");
     } catch (error) {
       if (error.status === 409) {
-        // The preview endpoint returns only an error when no interpolation is possible.
-        const snapshot = await request("frame?locate=true&calibrated=false").catch(() => null);
+        const snapshot = await request("frame?slot=" + slot + "&locate=true&calibrated=false&allow_multiple=true").catch(() => null);
         if (snapshot?.camera_uid === uid) await render(snapshot, uid, error.message);
       }
       throw error;
@@ -364,16 +542,42 @@
     update();
   };
 
-  window.updateSampleVision = (info, metadata) => {
-    const changed = camera?.uid !== info?.uid;
+  window.updateSampleVision = (info, metadata, nextSlot = 0) => {
+    const changed = camera?.uid !== info?.uid || slot !== nextSlot;
+    slot = nextSlot;
     if (changed) {
-      if (draft) notice("Camera 1 đã đổi. Chụp vật để bắt đầu bản nháp mới.", true);
+      if (draft) notice(camLabel() + " đã đổi. Chụp vật để bắt đầu bản nháp mới.", true);
       draft = null;
       completed = false;
       clearMap();
     }
     camera = info;
     summary = metadata;
+    update();
+  };
+
+  window.updatePickTestStatus = (tState, aState) => {
+    if (tState) testState = tState;
+    if (aState) autoState = aState;
+    const badge = el("pickTestBadge");
+    if (badge) {
+      if (testState.running) {
+        setText("pickTestBadge", `Đang chạy ${testState.step}/${testState.total_steps}`, "warn");
+      } else if (autoState.active) {
+        setText("pickTestBadge", "Tự động · " + autoState.state, "ok");
+      } else if (testState.state === "done") {
+        setText("pickTestBadge", "Hoàn tất", "ok");
+      } else if (testState.state === "fault" || autoState.state === "fault") {
+        setText("pickTestBadge", "Lỗi / Đã dừng", "err");
+      } else {
+        setText("pickTestBadge", "Sẵn sàng", "");
+      }
+    }
+    if (testState.running && testState.message) {
+      setText("pickTestStatus", testState.message, "warn");
+    } else if (autoState.active && autoState.message) {
+      setText("pickTestStatus", "[Tự động] " + autoState.message, "ok");
+    }
     update();
   };
 

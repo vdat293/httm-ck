@@ -8,7 +8,7 @@ import zxingcpp
 from fastapi.testclient import TestClient
 
 from test_server import pick_controller, server
-from test_server.belt_detection import BeltVision
+from test_server.belt_detection import BeltVision, detect_green_belt_quad
 from test_server.pick_controller import PickController
 from test_server.picking import PickSetup, PickVision, pick_sequence
 
@@ -287,3 +287,132 @@ def test_serial_status_distinguishes_unsupported_ir_and_real_gpio_reports():
     assert serial.status()["belt_rpm"] == 15.0
     serial._parse_rx("SORT:HELD_CAMERA")
     assert serial.status()["belt_state"] == "STOPPED"
+
+
+def test_shadow_suppression_overhang_clutter_and_multi_object_selection():
+    # Realistic desk (tan) + green conveyor belt + aluminum rail
+    bg = np.full((360, 480, 3), (148, 175, 197), np.uint8)
+    cv2.rectangle(bg, (0, 80), (479, 280), (125, 138, 92), cv2.FILLED)
+    quad = detect_green_belt_quad(bg)
+    assert quad is not None
+    vision = BeltVision(bg, quad, allow_overhang=True)
+
+    frame = bg.copy()
+    # Add a moved black USB cable in the overhang zone ABOVE the belt rail -> must be ignored!
+    cv2.rectangle(frame, (180, 62), (380, 74), (20, 20, 20), cv2.FILLED)
+    # Two adjacent parcels with a dark green cast shadow bridging between them!
+    cv2.rectangle(frame, (170, 150), (250, 230), (80, 88, 60), cv2.FILLED)  # cast shadow on green belt
+    cv2.circle(frame, (140, 185), 40, (145, 78, 82), cv2.FILLED)  # purple cylinder
+    cv2.circle(frame, (140, 170), 22, (248, 248, 245), cv2.FILLED)  # bright white lid
+    cv2.circle(frame, (290, 185), 40, (128, 132, 165), cv2.FILLED)  # pink cylinder
+    cv2.circle(frame, (290, 170), 22, (248, 248, 245), cv2.FILLED)  # bright white lid
+
+    strict = vision.locate(frame, allow_multiple=False)
+    assert strict["status"] == "multiple"
+    assert len(strict["objects"]) == 2
+    assert all(not obj["partial"] for obj in strict["objects"])
+    assert np.allclose(strict["objects"][0]["center_px"], [140, 185], atol=6)
+    assert np.allclose(strict["objects"][1]["center_px"], [290, 185], atol=6)
+    assert np.allclose(strict["objects"][0]["top_center_px"], [140, 170], atol=4)
+
+    multi = vision.locate(frame, allow_multiple=True)
+    assert multi["status"] == "located"
+    assert len(multi["objects"]) == 2
+    assert "obb" in multi and len(multi["obb"]) == 4
+    assert -90.0 <= multi["angle_deg"] < 90.0
+
+
+def test_dual_usb_cameras_keep_independent_backgrounds_and_pick_test_cycle(monkeypatch, tmp_path):
+    bg0 = np.full((360, 480, 3), (148, 175, 197), np.uint8)
+    cv2.rectangle(bg0, (0, 70), (479, 290), (125, 138, 92), cv2.FILLED)
+    bg1 = np.full((360, 480, 3), (110, 145, 170), np.uint8)
+    cv2.rectangle(bg1, (0, 80), (430, 280), (65, 92, 52), cv2.FILLED)
+
+    camera = server.DualCameraManager()
+    camera.uids = ["usb-cam-0", "usb-cam-1"]
+    now = time.time()
+    camera.latest_jpeg = [jpeg(bg0), jpeg(bg1)]
+    camera.last_frame_ts = [now, now]
+
+    serial = server.SerialManager()
+    serial.connected = True
+    serial.belt_state = "STOPPED"
+    serial.arm_capability = "ready"
+    pose = [77, 77, 100, 78, 90, 90]
+    sent_commands = []
+
+    async def fake_read_pose(command=None, prefix=None, expected=None, timeout=4):
+        sent_commands.append(command or "ARM:POSE")
+        if expected is not None:
+            pose[:] = list(expected)
+        return pose.copy()
+
+    monkeypatch.setattr(serial, "read_pose", fake_read_pose)
+    monkeypatch.setattr(server, "dual_cam", camera)
+    monkeypatch.setattr(server, "serial_mgr", serial)
+    monkeypatch.setattr(server, "BELT_BACKGROUND_FILE", tmp_path / "belt_background.json")
+    monkeypatch.setattr(server, "PICK_SETUP_FILE", tmp_path / "pick_setup.json")
+    monkeypatch.setattr(server, "PICK_SAMPLE_DB", tmp_path / "pick_samples.sqlite3")
+    monkeypatch.setattr(server, "sample_drafts", {})
+    client = TestClient(server.app)
+
+    # Capture independent backgrounds for BOTH USB cameras (slot 0 and slot 1)
+    assert client.post("/api/pick/background", json={"slot": 0}).status_code == 200
+    assert client.post("/api/pick/background", json={"slot": 1}).status_code == 200
+    sum0 = client.get("/api/pick/setup?summary=true&slot=0").json()
+    sum1 = client.get("/api/pick/setup?summary=true&slot=1").json()
+    assert sum0["camera_uid"] == "usb-cam-0" and sum0["background_frame_size"] == [480, 360]
+    assert sum1["camera_uid"] == "usb-cam-1" and sum1["background_frame_size"] == [480, 360]
+    assert set(sum0["saved_background_uids"]) == {"usb-cam-0", "usb-cam-1"}
+
+    # Place one parcel on Cam 0 and one on Cam 1; verify both locate independently
+    frame0 = bg0.copy()
+    cv2.circle(frame0, (240, 180), 36, (145, 78, 82), cv2.FILLED)
+    frame1 = bg1.copy()
+    cv2.circle(frame1, (200, 180), 34, (130, 130, 175), cv2.FILLED)
+    camera.latest_jpeg = [jpeg(frame0), jpeg(frame1)]
+    camera.last_frame_ts = [time.time(), time.time()]
+
+    loc0 = client.get("/api/pick/frame?slot=0&locate=true&calibrated=false&detector=background").json()["target"]
+    loc1 = client.get("/api/pick/frame?slot=1&locate=true&calibrated=false&detector=background").json()["target"]
+    assert loc0["status"] == "located" and np.allclose(loc0["center_px"], [240, 180], atol=4)
+    assert loc1["status"] == "located" and np.allclose(loc1["center_px"], [200, 180], atol=4)
+
+    # Teach 1 sample point on Cam 0 + minimal routes (transit, closed, BAC_above, BAC_down)
+    cap = client.post("/api/pick/samples/capture?slot=0").json()
+    key = cap["id"]
+    pose[:] = [90, 68, 95, 80, 90, 45]
+    assert client.post(f"/api/pick/samples/{key}/above").status_code == 200
+    pose[:] = [90, 92, 112, 84, 90, 45]
+    assert client.post(f"/api/pick/samples/{key}/save").status_code == 200
+
+    for name, rpose in [
+        ("transit", [77, 77, 100, 78, 90, 45]),
+        ("closed", [77, 77, 100, 78, 90, 110]),
+        ("BAC_above", [45, 72, 95, 80, 90, 45]),
+        ("BAC_down", [45, 90, 108, 82, 90, 45]),
+    ]:
+        pose[:] = rpose
+        assert client.post(f"/api/pick/samples/route/{name}").status_code == 200
+
+    # Dry-run 10-step pick-and-place test (must NOT send motion commands)
+    sent_commands.clear()
+    dry = client.post("/api/pick/test-cycle", json={
+        "slot": 0, "mode": "samples", "zone": "BAC", "detector": "background", "dry_run": True,
+    })
+    assert dry.status_code == 200
+    body = dry.json()
+    assert body["dry_run"] is True and body["zone"] == "BAC" and len(body["steps"]) == 10
+    assert sent_commands == []
+
+    # Execute stationary 10-step pick-and-place cycle (must use segmented ARM:MOVE <= 14 deg + SERVO:5, belt stays STOPPED)
+    pose[:] = [77, 77, 100, 78, 90, 45]
+    live_res = client.post("/api/pick/test-cycle", json={
+        "slot": 0, "mode": "samples", "zone": "BAC", "detector": "background", "dry_run": False,
+    })
+    assert live_res.status_code == 200
+    assert pose == [77, 77, 100, 78, 90, 45]
+    assert serial.belt_state == "STOPPED"
+    assert any(c.startswith("ARM:MOVE:") for c in sent_commands)
+    assert "SERVO:5:110" in sent_commands and "SERVO:5:45" in sent_commands
+    assert all(not c.startswith("RUN:") for c in sent_commands)
