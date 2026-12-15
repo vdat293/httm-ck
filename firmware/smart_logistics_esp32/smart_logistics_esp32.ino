@@ -2,31 +2,26 @@
  * smart_logistics_esp32.ino
  * Firmware chính thức cho Hệ thống Phân loại Bưu kiện Thông minh (ESP32-S3)
  *
- * Phần cứng (tham chiếu từ firmware/reference/robot_teaching_web.ino):
- *   - PCA9685 @ 0x40 (I2C: SDA=GPIO 10, SCL=GPIO 11) -> 5 servo cánh tay (ID 0..4):
- *       ID 0: Base
- *       ID 1: Shoulder (TD-8135MG 35kg, giới hạn xung an toàn 1000..2000 us)
- *       ID 2: Elbow
- *       ID 3: Wrist
- *       ID 4: Tool Rotate (nhận góc xoay OBB từ Camera/YOLO)
- *   - Servo kẹp trực tiếp trên ESP32-S3 (LEDC 50 Hz, 14-bit):
- *       ID 5: Gripper -> GPIO 7
+ * Phần cứng (mô hình kẹp đen, theo So_do_chan_dau_noi_ARM.docx):
+ *   - PCA9685 @ 0x40 (I2C: SDA=GPIO 8, SCL=GPIO 9) -> 6 servo, kênh 0..5 (vai: servo số 35 kg):
+ *       ID 0: Base, 1: Shoulder, 2: Elbow, 3: Wrist,
+ *       ID 4: Tool Rotate (nhận góc xoay OBB từ Camera/YOLO), 5: Gripper
  *   - BTS7960 (H-bridge, PWM 5 kHz, 8-bit) điều khiển động cơ băng tải JGB37-545:
  *       RPWM -> GPIO 2 (FWD), LPWM -> GPIO 4 (REV), R_EN/L_EN -> 5V
  *   - Encoder Hall JGB37-545 (11 PPR * 1:30 = 330 PPR):
  *       Channel A -> GPIO 5 (PCNT), Channel B -> GPIO 6 (PCNT)
- *   - Cảm biến tiệm cận LM393:
- *       OUT -> GPIO 19 (Active-LOW, debounce 80 ms)
+ *   - Hai cảm biến tiệm cận (Active-LOW, debounce 80 ms):
+ *       Cảm biến 1 -> GPIO 19, cảm biến 2 -> GPIO 20 (chỉ báo trạng thái)
  *
  * Giao tiếp UART với Python Backend (115200 baud, line-based '\n', RX buffer 1024 bytes):
- *   ESP32 -> Backend: READY, PONG, SENSOR:BLOCK, SENSOR:CLEAR, DETECT, DONE,
+ *   ESP32 -> Backend: READY, PONG, SENSOR:BLOCK, SENSOR:CLEAR, SENSOR2:BLOCK, SENSOR2:CLEAR, DETECT, DONE,
  *                     BELT_STATUS:rpm=...,duty=...,state=..., POS_CURRENT:..., LOG:..., ERROR:...
  *   Backend -> ESP32: PING, HOME, STOP, SERVO:<id>:<angle>, RUN:<step1>|<step2>|...,
  *                     NO_DETECT, RELEASE_OBJECT, BELT:START|STOP|DIR|SPEED|DUTY|PID|STATUS,
  *                     GETPOS, GETHOME, SETHOME, GETMAP, SETMAP, SETSPEED, SETPAUSE, SENSOR:STATUS
  *   Automatic sorting: SORT:POSE, SORT:ARM:<pose>, SORT:PING, SORT:HOLD, SORT:PICK:<steps>
  *   Sort replies: SORT:POSE:<pose>, SORT:READY, SORT:DONE
- *   Manual arm: ARM:CAPS, ARM:POSE, ARM:DIAG, ARM:MOVE:<pose>
+ *   Manual arm: ARM:CAPS, ARM:POSE, ARM:DIAG, ARM:RELEASE, ARM:MOVE:<pose>
  */
 
 #include <Arduino.h>
@@ -35,15 +30,25 @@
 #include "driver/pcnt.h"
 
 // ==================== 1. CẤU HÌNH PHẦN CỨNG ====================
-#define SDA_PIN              10
-#define SCL_PIN              11
+// Mô hình kẹp đen: SDA 8, SCL 9, kênh {0,1,2,3,7,5} (servo 4 đang cắm ở kênh 7).
+// Mô hình kẹp trắng: SDA 10, SCL 11, kênh {0,1,8,3,4,5}.
+#define SDA_PIN              8
+#define SCL_PIN              9
 #define PCA_ADDR             0x40
+#define SERVO_CHANNELS       {0, 1, 2, 3, 7, 5}
 
-// Servo S5 (Gripper) đấu trực tiếp trên GPIO 7 của ESP32-S3 (LEDC 50 Hz, 14-bit)
-#define GRIPPER_ID           5
-#define GRIPPER_PWM_PIN      7
-#define GRIPPER_PWM_RES_BITS 14
-#define GRIPPER_PWM_MAX_DUTY ((1UL << GRIPPER_PWM_RES_BITS) - 1UL)
+// Góc HOME: {Base, Shoulder, Elbow, Wrist, Tool Rotate, Gripper}.
+// Lấy từ firmware cũ của mô hình kẹp đen.
+// Khi HOME_DEFINED = 0, lệnh HOME bị từ chối cho tới khi nhận SETHOME.
+#define HOME_DEFINED         1
+#define HOME_ANGLES          {77, 77, 100, 78, 90, 90}
+
+// 0: khởi động xong không phát xung mới, servo chờ lệnh.
+// 1: tự đưa tay về HOME khi khởi động (cần HOME_DEFINED = 1).
+#define HOME_ON_BOOT         0
+#if HOME_ON_BOOT && !HOME_DEFINED
+#error "HOME_ON_BOOT cần HOME_DEFINED = 1 và HOME_ANGLES đã kiểm tra"
+#endif
 
 // BTS7960 (Arduino ESP32 core 3.x pin-based LEDC API)
 #define BTS_RPWM_PIN      2
@@ -63,17 +68,24 @@
 #define PCNT_CHAN_A        PCNT_CHANNEL_0
 #define PCNT_CHAN_B        PCNT_CHANNEL_1
 
+// Lực nền cho bộ giữ tốc độ, ước lượng từ lần thử ngày 2026-12-10 (duty 60 cho khoảng 27 RPM).
+#define BELT_DUTY_OFFSET   30.0f  // lực để thắng ma sát
+#define BELT_DUTY_PER_RPM  1.1f
+#define BELT_START_DUTY    60.0f  // lực tối thiểu khi băng chưa quay
+
 // Bảo vệ cầu H & phát hiện kẹt băng tải
 #define BTS_DIR_DEADTIME_MS   200
 #define BTS_STALL_TIMEOUT_MS  1500
 #define BTS_STALL_MIN_DUTY    50
 #define BTS_STALL_MAX_RPM     5.0f
 
-// GPIO19 là USB D- khi dùng cổng native. Giữ GPIO19 cho cổng USB-to-UART.
+// GPIO19/20 là USB D-/D+ khi dùng cổng native. Chỉ dùng hai chân này với cổng USB-to-UART.
 #if ARDUINO_USB_CDC_ON_BOOT
 #define SENSOR_PIN          18
+#define SENSOR2_PIN         -1  // không dùng
 #else
 #define SENSOR_PIN          19
+#define SENSOR2_PIN         20
 #endif
 #define SENSOR_ACTIVE_LEVEL LOW
 
@@ -81,24 +93,26 @@
 #define SERVO_COUNT       6
 #define SERVO_FREQ        50
 #define PCA_OSCILLATOR_HZ 27000000UL
-#define USMIN             470
-#define USMAX             2400
-#define SERVO35_ID        1     // Shoulder TD-8135MG 35kg
-#define SERVO35_MIN_US    1000  // Giới hạn an toàn cơ khí
-#define SERVO35_MAX_US    2000
+// Độ rộng xung ứng với 0° và 180° của từng khớp.
+// Vai là servo 35 kg: giữ 1000..2000 us, chỉ mở rộng sau khi kiểm tra giới hạn cơ khí.
+// Đổi bảng này làm cùng một góc lệnh ra vị trí khác, nên phải dạy lại tư thế của khớp đó.
+const uint16_t SERVO_MIN_US[SERVO_COUNT] = {470, 1000, 470, 470, 470, 470};
+const uint16_t SERVO_MAX_US[SERVO_COUNT] = {2400, 2000, 2400, 2400, 2400, 2400};
 #define MAX_STEPS         30
 const size_t MAX_UART_LINE = 800;
 
 Adafruit_PWMServoDriver pwm = Adafruit_PWMServoDriver(PCA_ADDR);
 bool pwmConfigured = false;
-bool gripperPwmReady = false;
 bool pwmWriteFailed = false;
 bool pwmBusReady = false;
 
-uint16_t homeAngles[SERVO_COUNT]    = {77, 77, 100, 78, 90, 90};
-uint16_t currentAngles[SERVO_COUNT] = {77, 77, 100, 78, 90, 90};
-float    actualAngles[SERVO_COUNT]  = {77, 77, 100, 78, 90, 90};
-uint8_t  pcaChannel[SERVO_COUNT]    = {0, 1, 2, 3, 4, 5};
+uint16_t homeAngles[SERVO_COUNT]    = HOME_ANGLES;
+bool     homeSet                    = HOME_DEFINED;
+// Servo không báo vị trí về. Hai mảng này chỉ đúng với khớp có outputOn = true.
+uint16_t currentAngles[SERVO_COUNT] = {90, 90, 90, 90, 90, 90};
+float    actualAngles[SERVO_COUNT]  = {90, 90, 90, 90, 90, 90};
+bool     outputOn[SERVO_COUNT]      = {};
+uint8_t  pcaChannel[SERVO_COUNT]    = SERVO_CHANNELS;
 uint16_t homeDelayMs = 0;
 
 uint8_t  smoothSteps    = 18;
@@ -128,15 +142,14 @@ struct BeltController {
   BeltState state       = BELT_STOPPED;
   bool      dirFwd      = true;
   bool      usePID      = true;
-  uint8_t   speedPct    = 75;
   float     targetRPM   = 60.0f;
   float     measuredRPM = 0.0f;
   uint8_t   targetDuty  = 180;
   uint8_t   currentDuty = 0;
 
   // Hệ số PID giữ tốc độ băng tải ổn định
-  float kp = 1.5f;
-  float ki = 0.2f;
+  float kp = 0.15f;
+  float ki = 0.4f;
   float kd = 0.0f;
   float pidIntegral  = 0.0f;
   float pidPrevError = 0.0f;
@@ -169,11 +182,15 @@ int           sensorStable             = HIGH;
 bool          noDetectPending          = false;
 bool          detectTimeoutReported    = false;
 unsigned long sensorChangedMs          = 0;
+int           sensor2Sample            = HIGH;
+int           sensor2Stable            = HIGH;
+unsigned long sensor2ChangedMs         = 0;
 unsigned long sensorTriggerMs          = 0;
 unsigned long detectSentMs             = 0;
 
 // Chuỗi bước đang chạy
 uint16_t runningSequence[MAX_STEPS][SERVO_COUNT];
+uint8_t  stepJoints[MAX_STEPS];  // bit i = 1: bước này được phép cấp xung lần đầu cho khớp i
 uint8_t  runningStepCount = 0;
 uint8_t  currentStepIndex = 0;
 bool     scriptRunning    = false;
@@ -215,9 +232,7 @@ void sendPosCurrent(const char *prefix = "POS_CURRENT:") {
 // ==================== 5. ĐIỀU KHIỂN SERVO (S-CURVE) ====================
 uint32_t angleToPulseUs(int angle, uint8_t servoId) {
   angle = constrain(angle, 0, 180);
-  const int minUs = (servoId == SERVO35_ID) ? SERVO35_MIN_US : USMIN;
-  const int maxUs = (servoId == SERVO35_ID) ? SERVO35_MAX_US : USMAX;
-  return (uint32_t)map(angle, 0, 180, minUs, maxUs);
+  return (uint32_t)map(angle, 0, 180, SERVO_MIN_US[servoId], SERVO_MAX_US[servoId]);
 }
 
 uint16_t angleToPulse(int angle, uint8_t servoId) {
@@ -226,22 +241,16 @@ uint16_t angleToPulse(int angle, uint8_t servoId) {
   return (uint16_t)roundf(pulseUs * 4096.0f / periodUs);
 }
 
-uint32_t angleToGripperDuty(int angle) {
-  const uint32_t pulseUs = angleToPulseUs(angle, GRIPPER_ID);
-  const float periodUs = 1000000.0f / SERVO_FREQ;
-  const float ticks = (float)(1UL << GRIPPER_PWM_RES_BITS);
-  return constrain((uint32_t)roundf(pulseUs * ticks / periodUs), 0UL, GRIPPER_PWM_MAX_DUTY);
-}
-
-void setupGripperPWM() {
-  gripperPwmReady = ledcAttach(GRIPPER_PWM_PIN, SERVO_FREQ, GRIPPER_PWM_RES_BITS);
-  if (gripperPwmReady) {
-    ledcWrite(GRIPPER_PWM_PIN, angleToGripperDuty(homeAngles[GRIPPER_ID]));
-  }
-}
-
 inline bool armPwmReady() {
-  return pwmConfigured && gripperPwmReady;
+  return pwmConfigured;
+}
+
+// Chỉ biết tư thế cả tay khi cả sáu khớp đã được cấp xung.
+bool poseKnown() {
+  for (uint8_t i = 0; i < SERVO_COUNT; i++) {
+    if (!outputOn[i]) return false;
+  }
+  return true;
 }
 
 inline float sCurve(float t) {
@@ -250,25 +259,29 @@ inline float sCurve(float t) {
 
 bool writeServoPosition(uint8_t servoNum, float position) {
   uint16_t angle = (uint16_t)(position + 0.5f);
-  if (servoNum == GRIPPER_ID) {
-    if (!gripperPwmReady || !ledcWrite(GRIPPER_PWM_PIN, angleToGripperDuty(angle))) {
-      pwmWriteFailed = true;
-      errorMsg("ARM_PWM_WRITE");
-      return false;
-    }
-    pwmWriteFailed = false;
-    actualAngles[servoNum] = position;
-    currentAngles[servoNum] = angle;
-    return true;
-  }
   if (!pwmConfigured || pwm.setPWM(pcaChannel[servoNum], 0, angleToPulse(angle, servoNum)) != 0) {
     pwmWriteFailed = true;
     errorMsg("ARM_PWM_WRITE");
     return false;
   }
   pwmWriteFailed = false;
+  outputOn[servoNum] = true;
   actualAngles[servoNum] = position;
   currentAngles[servoNum] = angle;
+  return true;
+}
+
+// Tắt xung cả sáu khớp. Tay mất lực nếu nguồn servo đang bật.
+bool releaseServos() {
+  for (uint8_t i = 0; i < SERVO_COUNT; i++) {
+    if (!pwmConfigured || pwm.setPWM(pcaChannel[i], 0, 4096) != 0) {
+      pwmWriteFailed = true;
+      errorMsg("ARM_PWM_WRITE");
+      return false;
+    }
+    outputOn[i] = false;
+  }
+  pwmWriteFailed = false;
   return true;
 }
 
@@ -285,6 +298,31 @@ bool readPcaRegisters(uint8_t first, uint8_t *data, size_t count) {
 bool pwmClockConfigured(uint8_t mode, uint8_t prescale) {
   const uint8_t expected = (uint8_t)roundf(PCA_OSCILLATOR_HZ / (4096.0f * SERVO_FREQ)) - 1;
   return (mode & (MODE1_SLEEP | MODE1_AI)) == MODE1_AI && prescale == expected;
+}
+
+bool readChannelTicks(uint8_t channel, uint16_t &on, uint16_t &off) {
+  uint8_t ticks[4];
+  if (!readPcaRegisters(PCA9685_LED0_ON_L + 4 * channel, ticks, sizeof(ticks))) return false;
+  on = ticks[0] | ((uint16_t)ticks[1] << 8);
+  off = ticks[2] | ((uint16_t)ticks[3] << 8);
+  return true;
+}
+
+// PCA9685 giữ xung khi chỉ ESP32 khởi động lại. Đọc lại góc đang giữ để lệnh sau không làm tay giật.
+// Sau khi cấp nguồn mới, các kênh đều tắt nên mọi khớp ở trạng thái chưa cấp xung.
+void restoreHeldPose() {
+  for (uint8_t i = 0; i < SERVO_COUNT; i++) {
+    uint16_t on = 0, off = 0;
+    if (!readChannelTicks(pcaChannel[i], on, off) || on != 0) continue;
+    if (off < angleToPulse(0, i) || off > angleToPulse(180, i)) continue;
+    uint16_t best = 0;
+    for (uint16_t angle = 1; angle <= 180; angle++) {
+      if (abs((int)angleToPulse(angle, i) - (int)off) < abs((int)angleToPulse(best, i) - (int)off)) best = angle;
+    }
+    currentAngles[i] = best;
+    actualAngles[i] = best;
+    outputOn[i] = true;
+  }
 }
 
 void sendArmDiagnostic() {
@@ -317,32 +355,18 @@ void sendArmDiagnostic() {
                   ",clock_matches=" + String(clockMatches ? 1 : 0) +
                   ",configured=" + String(pwmConfigured ? 1 : 0) +
                   ",write_failed=" + String(pwmWriteFailed ? 1 : 0);
-  const uint32_t gripperFreq = gripperPwmReady ? ledcReadFreq(GRIPPER_PWM_PIN) : 0;
-  const uint32_t gripperDuty = gripperPwmReady ? ledcRead(GRIPPER_PWM_PIN) : 0;
   if (clockMatches) {
     uint8_t matching = 0;
     for (uint8_t i = 0; i < SERVO_COUNT; i++) {
-      if (i == GRIPPER_ID) {
-        if (gripperPwmReady &&
-            abs((int)gripperFreq - SERVO_FREQ) <= 1 &&
-            gripperDuty == angleToGripperDuty(currentAngles[i])) {
-          matching++;
-        }
-        continue;
-      }
-      uint8_t ticks[4];
-      const uint8_t reg = PCA9685_LED0_ON_L + 4 * pcaChannel[i];
-      if (!readPcaRegisters(reg, ticks, sizeof(ticks))) continue;
-      const uint16_t on = ticks[0] | ((uint16_t)ticks[1] << 8);
-      const uint16_t off = ticks[2] | ((uint16_t)ticks[3] << 8);
-      if (on == 0 && off == angleToPulse(currentAngles[i], i)) matching++;
+      uint16_t on = 0, off = 0;
+      if (outputOn[i] && readChannelTicks(pcaChannel[i], on, off) &&
+          on == 0 && off == angleToPulse(currentAngles[i], i)) matching++;
     }
     result += ",channels_matching=" + String(matching) + "/" + String(SERVO_COUNT);
   }
-  result += ",gripper_gpio=" + String(GRIPPER_PWM_PIN) +
-            ",gripper_ready=" + String(gripperPwmReady ? 1 : 0) +
-            ",gripper_freq=" + String(gripperFreq) +
-            ",gripper_duty=" + String(gripperDuty);
+  result += ",outputs=";
+  for (uint8_t i = 0; i < SERVO_COUNT; i++) result += outputOn[i] ? "1" : "0";
+  result += ",home_set=" + String(homeSet ? 1 : 0);
   sendMsg(result);
 }
 
@@ -370,6 +394,21 @@ void setupBeltPWM() {
   beltWritePWM(0, 0);
 }
 
+// Đếm riêng cạnh của từng dây encoder để chẩn đoán. PCNT cộng trừ hai kênh,
+// nên khi một dây mất xung thì tổng quanh quẩn gần 0 dù động cơ đang quay.
+volatile uint32_t encEdgesA = 0;
+volatile uint32_t encEdgesB = 0;
+// Mức của B tại mỗi cạnh lên của A: lệch pha đúng thì gần như luôn về một phía.
+volatile uint32_t encBHigh = 0;
+volatile uint32_t encBLow = 0;
+void IRAM_ATTR onEncA() {
+  encEdgesA = encEdgesA + 1;
+  if (!digitalRead(ENC_A_PIN)) return;
+  if (digitalRead(ENC_B_PIN)) encBHigh = encBHigh + 1;
+  else encBLow = encBLow + 1;
+}
+void IRAM_ATTR onEncB() { encEdgesB = encEdgesB + 1; }
+
 void setupBeltEncoder() {
   pcnt_config_t cfgA = {
     .pulse_gpio_num = ENC_A_PIN,
@@ -390,8 +429,9 @@ void setupBeltEncoder() {
     .ctrl_gpio_num  = ENC_A_PIN,
     .lctrl_mode     = PCNT_MODE_REVERSE,
     .hctrl_mode     = PCNT_MODE_KEEP,
-    .pos_mode       = PCNT_COUNT_INC,
-    .neg_mode       = PCNT_COUNT_DEC,
+    // Ngược với kênh A. Nếu đặt giống nhau, hai kênh triệt tiêu và tổng luôn gần 0.
+    .pos_mode       = PCNT_COUNT_DEC,
+    .neg_mode       = PCNT_COUNT_INC,
     .counter_h_lim  = 32767,
     .counter_l_lim  = -32768,
     .unit           = PCNT_UNIT_ENC,
@@ -404,6 +444,8 @@ void setupBeltEncoder() {
   pcnt_counter_resume(PCNT_UNIT_ENC);
   belt.lastPcntValue = 0;
   belt.encoderAccum = 0;
+  attachInterrupt(ENC_A_PIN, onEncA, CHANGE);
+  attachInterrupt(ENC_B_PIN, onEncB, CHANGE);
 }
 
 String beltStatusString() {
@@ -417,7 +459,13 @@ String beltStatusString() {
          ",stalled=" + String(belt.stalled ? "1" : "0");
 }
 
+uint8_t beltBaseDuty() {
+  if (belt.targetRPM <= 0.0f) return 0;
+  return (uint8_t)constrain(BELT_DUTY_OFFSET + BELT_DUTY_PER_RPM * belt.targetRPM, 0.0f, (float)BTS_PWM_FWD_FULL);
+}
+
 void startBelt() {
+  if (belt.usePID) belt.targetDuty = beltBaseDuty();
   belt.state = belt.dirFwd ? BELT_RUN_FWD : BELT_RUN_REV;
   belt.pidIntegral = 0.0f;
   belt.pidPrevError = 0.0f;
@@ -448,8 +496,9 @@ void updateBelt() {
     int16_t raw = 0;
     pcnt_get_counter_value(PCNT_UNIT_ENC, &raw);
     int32_t delta = (int32_t)raw - (int32_t)belt.lastPcntValue;
-    if (delta > 32767) delta -= 65536;
-    if (delta < -32767) delta += 65536;
+    // PCNT về 0 khi chạm +32767 hoặc -32768, không quay vòng sang đầu kia.
+    if (delta < -16384) delta += 32767;
+    else if (delta > 16384) delta -= 32768;
     belt.lastPcntValue = raw;
     belt.encoderAccum += delta;
 
@@ -471,8 +520,13 @@ void updateBelt() {
     float deriv = (dt > 0.0f) ? (err - belt.pidPrevError) / dt : 0.0f;
     belt.pidPrevError = err;
 
-    float baseDuty = (float)BTS_PWM_FWD_FULL * ((float)belt.speedPct / 100.0f);
+    float baseDuty = beltBaseDuty();
     float outDuty = baseDuty + belt.kp * err + belt.ki * belt.pidIntegral + belt.kd * deriv;
+    // Encoder chưa báo quay: giữ lực nền, không để PID đẩy lên tối đa vì số đo sai.
+    if (belt.measuredRPM < BTS_STALL_MAX_RPM) {
+      belt.pidIntegral = 0.0f;
+      outDuty = baseDuty > 0.0f ? max(baseDuty, BELT_START_DUTY) : 0.0f;
+    }
     belt.targetDuty = (uint8_t)constrain((int)roundf(outDuty), 0, BTS_PWM_FWD_FULL);
     belt.lastPidMs = now;
   }
@@ -540,8 +594,10 @@ unsigned long motionPause() {
   return 0;
 }
 
-void beginSequence(uint8_t count, MotionKind kind) {
+// joints: các khớp được phép cấp xung lần đầu (RUN, ARM:MOVE chỉ chạy khi cả sáu khớp đã có xung).
+void beginSequence(uint8_t count, MotionKind kind, uint8_t joints = 0) {
   stopBelt();
+  for (uint8_t i = 0; i < count; i++) stepJoints[i] = joints;
   motionKind = kind;
   runningStepCount = count;
   currentStepIndex = 0;
@@ -552,9 +608,28 @@ void beginSequence(uint8_t count, MotionKind kind) {
   sysState = STATE_RUNNING;
 }
 
+// Khi còn khớp chưa cấp xung, đi lần lượt từng khớp để sáu servo không cùng giật một lúc.
+void startHome() {
+  const bool oneByOne = homeDelayMs || !poseKnown();
+  const uint8_t count = oneByOne ? SERVO_COUNT : 1;
+  for (uint8_t i = 0; i < count; i++) {
+    for (uint8_t j = 0; j < SERVO_COUNT; j++) {
+      runningSequence[i][j] = count == 1 || j <= i ? homeAngles[j] : currentAngles[j];
+    }
+  }
+  beginSequence(count, MOTION_HOME);
+  if (oneByOne) {
+    for (uint8_t i = 0; i < count; i++) stepJoints[i] = 1 << i;
+  }
+}
+
 bool parseRunCommand(const String &payload, bool calibrated = false) {
   if (!armPwmReady()) {
     errorMsg("ARM_PWM_NOT_READY");
+    return false;
+  }
+  if (!poseKnown()) {
+    errorMsg("ARM_POSE_UNKNOWN");
     return false;
   }
   uint8_t count = 0;
@@ -634,6 +709,14 @@ void executeNextStep() {
     if (now - stepEndMs < motionPause()) return;
     bool hasMotion = false;
     for (uint8_t i = 0; i < SERVO_COUNT; i++) {
+      // Lần cấp xung đầu: chưa biết vị trí thật nên ra thẳng góc đích, không nội suy từ góc giả định.
+      if (!outputOn[i] && (stepJoints[currentStepIndex] & (1 << i))) {
+        if (!writeServoPosition(i, runningSequence[currentStepIndex][i])) {
+          stopSystem();
+          return;
+        }
+        hasMotion = true;
+      }
       stepStart[i] = actualAngles[i];
       stepDiff[i] = (float)runningSequence[currentStepIndex][i] - stepStart[i];
       if (fabsf(stepDiff[i]) >= 0.5f) hasMotion = true;
@@ -652,6 +735,7 @@ void executeNextStep() {
   lastSliceMs = now;
   float eased = sCurve((float)++stepSlice / (float)stepSlices);
   for (uint8_t i = 0; i < SERVO_COUNT; i++) {
+    if (!outputOn[i]) continue;
     float angle = stepStart[i] + stepDiff[i] * eased;
     if (!writeServoPosition(i, angle)) {
       stopSystem();
@@ -675,6 +759,21 @@ void holdForCamera() {
   sysState = STATE_DETECTING;
   sendMsg("SORT:HELD_CAMERA");
   sendMsg("DETECT");
+}
+
+// Cảm biến 2 chỉ báo sự kiện, không ảnh hưởng băng tải hay chu trình gắp.
+void checkSensor2() {
+  if (SENSOR2_PIN < 0) return;
+  const unsigned long now = millis();
+  const int level = digitalRead(SENSOR2_PIN);
+  if (level != sensor2Sample) {
+    sensor2Sample = level;
+    sensor2ChangedMs = now;
+  }
+  if (sensor2Sample != sensor2Stable && now - sensor2ChangedMs >= SENSOR_DEBOUNCE_MS) {
+    sensor2Stable = sensor2Sample;
+    sendMsg(sensor2Stable == SENSOR_ACTIVE_LEVEL ? "SENSOR2:BLOCK" : "SENSOR2:CLEAR");
+  }
 }
 
 void checkSensor() {
@@ -741,12 +840,26 @@ void handleSerialCommand(String cmd) {
     sendMsg(beltStatusString());
     return;
   }
+  if (cmd == "ENC:RAW") {
+    sendMsg("ENC_RAW:a_edges=" + String(encEdgesA) + ",b_edges=" + String(encEdgesB) +
+            ",a=" + String(digitalRead(ENC_A_PIN)) + ",b=" + String(digitalRead(ENC_B_PIN)) +
+            ",count=" + String(belt.encoderAccum) +
+            ",b_high=" + String(encBHigh) + ",b_low=" + String(encBLow));
+    return;
+  }
   if (cmd == "SENSOR:STATUS") {
     const int level = digitalRead(SENSOR_PIN);
-    sendMsg("SENSOR_LEVEL:gpio=" + String(SENSOR_PIN) +
-            ",level=" + String(level == LOW ? "LOW" : "HIGH") +
-            ",active=" + String(level == SENSOR_ACTIVE_LEVEL ? 1 : 0) +
-            ",role=infeed");
+    String reply = "SENSOR_LEVEL:gpio=" + String(SENSOR_PIN) +
+                   ",level=" + String(level == LOW ? "LOW" : "HIGH") +
+                   ",active=" + String(level == SENSOR_ACTIVE_LEVEL ? 1 : 0) +
+                   ",role=infeed";
+    if (SENSOR2_PIN >= 0) {
+      const int level2 = digitalRead(SENSOR2_PIN);
+      reply += ",gpio2=" + String(SENSOR2_PIN) +
+               ",level2=" + String(level2 == LOW ? "LOW" : "HIGH") +
+               ",active2=" + String(level2 == SENSOR_ACTIVE_LEVEL ? 1 : 0);
+    }
+    sendMsg(reply);
     return;
   }
   if (cmd == "ARM:CAPS") {
@@ -768,6 +881,10 @@ void handleSerialCommand(String cmd) {
     }
     if (!armPwmReady()) {
       errorMsg("ARM_PWM_NOT_READY");
+      return;
+    }
+    if (!poseKnown()) {
+      errorMsg("ARM_POSE_UNKNOWN");
       return;
     }
     uint16_t target[SERVO_COUNT];
@@ -834,6 +951,10 @@ void handleSerialCommand(String cmd) {
       errorMsg("ARM_PWM_NOT_READY");
       return;
     }
+    if (!poseKnown()) {
+      errorMsg("ARM_POSE_UNKNOWN");
+      return;
+    }
     uint16_t transit[SERVO_COUNT];
     if (!parsePose(cmd.substring(9), transit)) {
       errorMsg("SORT_TRANSIT");
@@ -877,6 +998,15 @@ void handleSerialCommand(String cmd) {
     return;
   }
 
+  if (cmd == "ARM:RELEASE") {
+    if (belt.state != BELT_STOPPED) {
+      errorMsg("ARM_BUSY");
+      return;
+    }
+    if (releaseServos()) sendMsg("ARM:RELEASED");
+    return;
+  }
+
   if (cmd == "HOME") {
     if (scriptRunning || belt.state != BELT_STOPPED) {
       errorMsg("ARM_BUSY");
@@ -886,17 +1016,19 @@ void handleSerialCommand(String cmd) {
       errorMsg("ARM_PWM_NOT_READY");
       return;
     }
-    uint8_t count = homeDelayMs ? SERVO_COUNT : 1;
-    for (uint8_t i = 0; i < count; i++) {
-      for (uint8_t j = 0; j < SERVO_COUNT; j++) {
-        runningSequence[i][j] = count == 1 || j <= i ? homeAngles[j] : currentAngles[j];
-      }
+    if (!homeSet) {
+      errorMsg("ARM_HOME_NOT_SET");
+      return;
     }
-    beginSequence(count, MOTION_HOME);
+    startHome();
     return;
   }
 
   if (cmd == "GETHOME") {
+    if (!homeSet) {
+      errorMsg("ARM_HOME_NOT_SET");
+      return;
+    }
     String s = "HOME:";
     for (uint8_t i = 0; i < SERVO_COUNT; i++) {
       if (i > 0) s += ",";
@@ -925,6 +1057,7 @@ void handleSerialCommand(String cmd) {
     }
     if (idx == SERVO_COUNT) {
       for (uint8_t i = 0; i < SERVO_COUNT; i++) homeAngles[i] = tmp[i];
+      homeSet = true;
       logMsg("HOME_UPDATED");
       return;
     }
@@ -936,7 +1069,7 @@ void handleSerialCommand(String cmd) {
     String s = "MAP:";
     for (uint8_t i = 0; i < SERVO_COUNT; i++) {
       if (i > 0) s += ",";
-      s += (i == GRIPPER_ID) ? ("GPIO" + String(GRIPPER_PWM_PIN)) : String(pcaChannel[i]);
+      s += String(pcaChannel[i]);
     }
     sendMsg(s);
     return;
@@ -957,7 +1090,7 @@ void handleSerialCommand(String cmd) {
       if (parseAngle(cmd.substring(c1 + 1), angle)) {
         for (uint8_t i = 0; i < SERVO_COUNT; i++) runningSequence[0][i] = currentAngles[i];
         runningSequence[0][cmd[6] - '0'] = angle;
-        beginSequence(1, MOTION_SERVO);
+        beginSequence(1, MOTION_SERVO, 1 << (cmd[6] - '0'));
         return;
       }
     }
@@ -1036,10 +1169,9 @@ void handleSerialCommand(String cmd) {
 
   if (cmd.startsWith("BELT:SPEED:")) {
     int pct = constrain(cmd.substring(11).toInt(), 0, 100);
-    belt.speedPct = (uint8_t)pct;
     belt.usePID = true;
     belt.targetRPM = (float)pct * 0.85f;
-    belt.targetDuty = (uint8_t)(BTS_PWM_FWD_FULL * pct / 100);
+    belt.targetDuty = beltBaseDuty();
     sendMsg(beltStatusString());
     return;
   }
@@ -1087,6 +1219,13 @@ void handleSerialCommand(String cmd) {
   }
 
   if (cmd.startsWith("SETMAP:")) {
+    // Đổi kênh khi servo đang có xung sẽ để kênh cũ phát tiếp.
+    for (uint8_t i = 0; i < SERVO_COUNT; i++) {
+      if (outputOn[i]) {
+        errorMsg("ARM_BUSY");
+        return;
+      }
+    }
     String p = cmd.substring(7);
     int cStart = 0;
     uint8_t idx = 0;
@@ -1131,19 +1270,7 @@ void setup() {
                  readPcaRegisters(PCA9685_MODE1, &mode, 1) &&
                  readPcaRegisters(PCA9685_PRESCALE, &prescale, 1) &&
                  pwmClockConfigured(mode, prescale);
-  setupGripperPWM();
-  // Luôn thử xuất PWM ngay tại HOME khi khởi động (S0..S4 qua PCA9685, S5 qua GPIO 7).
-  for (uint8_t i = 0; i < SERVO_COUNT; i++) {
-    if (i == GRIPPER_ID) {
-      if (gripperPwmReady) {
-        ledcWrite(GRIPPER_PWM_PIN, angleToGripperDuty(homeAngles[i]));
-      }
-    } else {
-      pwm.setPWM(pcaChannel[i], 0, angleToPulse(homeAngles[i], i));
-    }
-    actualAngles[i] = homeAngles[i];
-    currentAngles[i] = homeAngles[i];
-  }
+  if (pwmConfigured) restoreHeldPose();
   if (!armPwmReady()) {
     errorMsg("ARM_PWM_NOT_READY");
   }
@@ -1151,6 +1278,7 @@ void setup() {
   setupBeltPWM();
   setupBeltEncoder();
   pinMode(SENSOR_PIN, INPUT_PULLUP);
+  if (SENSOR2_PIN >= 0) pinMode(SENSOR2_PIN, INPUT_PULLUP);
 
   // Chờ lệnh bật để băng tải không tự chạy lại sau khi ESP32 reset.
   belt.lastRpmMs = millis();
@@ -1159,6 +1287,9 @@ void setup() {
   stopBelt();
 
   sendMsg("READY");
+#if HOME_ON_BOOT
+  if (armPwmReady()) startHome();
+#endif
 }
 
 void loop() {
@@ -1190,5 +1321,6 @@ void loop() {
   }
   executeNextStep();
   checkSensor();
+  checkSensor2();
   updateBelt();
 }

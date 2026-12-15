@@ -20,7 +20,7 @@ from app.api.schemas import (
 )
 from app.core.config import settings
 from app.db import crud
-from app.db.database import get_db
+from app.db.database import get_db, is_untaught_trajectory
 from app.hardware.esp32_serial import ESP32SerialClient
 
 router = APIRouter(prefix="/api", tags=["Core Logistics"])
@@ -60,6 +60,10 @@ def _save_and_dispatch(
         traj = crud.get_zone_trajectory(db, decoded.zone)
         if traj is None:
             robot_reply = "ERROR:NO_TRAJECTORY"
+            crud.finish_dispatch(db, parcel.id, sorted_ok=False)
+        elif not esp32_client.state.mock_mode and is_untaught_trajectory(traj.steps_payload):
+            robot_reply = (f"ERROR:TRAJECTORY_NOT_TAUGHT: Khay {decoded.zone} vẫn dùng chuỗi góc mặc định. "
+                           "Dạy và lưu chuỗi góc trên mô hình thật trước khi cho tay chạy.")
             crud.finish_dispatch(db, parcel.id, sorted_ok=False)
         else:
             bind = db.get_bind()

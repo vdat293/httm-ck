@@ -254,6 +254,8 @@ class SerialManager:
                 message = {
                     "ERROR:ARM_PWM_WRITE": "ESP32 không ghi được PWM tới PCA9685.",
                     "ERROR:ARM_PWM_NOT_READY": "ESP32 chưa khởi tạo được PCA9685.",
+                    "ERROR:ARM_HOME_NOT_SET": "Firmware chưa có góc HOME. Đặt HOME đã kiểm tra trước khi dùng lệnh này.",
+                    "ERROR:ARM_POSE_UNKNOWN": "Chưa biết tư thế tay vì còn servo chưa được cấp xung. Về HOME trước khi di chuyển.",
                 }.get(line, f"ESP32 từ chối di chuyển ({line}).")
                 self.taught_pose.set_exception(ValueError(message))
             elif line.startswith(self.pose_prefix):
@@ -658,6 +660,12 @@ async def poll_serial_status():
         await asyncio.sleep(1)
 
 
+def startup_cameras(cameras: list[dict[str, Any]], points: list[dict]) -> list[dict[str, Any]]:
+    """Chọn hai camera lúc khởi động, đặt camera của điểm mẫu lưu gần nhất vào ô Camera 1."""
+    taught = points[-1]["camera_uid"] if points else None
+    return sorted(cameras, key=lambda camera: camera["uid"] != taught)[:2]
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global available_cameras
@@ -666,13 +674,14 @@ async def lifespan(app: FastAPI):
     if serial_mgr.connect()[0]:
         serial_mgr.send("STOP")
     available_cameras = await asyncio.to_thread(list_cameras)
-    usb_cams = [c for c in available_cameras if c.get("is_usb")]
-    chosen = usb_cams[:1] if len(usb_cams) >= 1 else available_cameras[:1]
-    uid0 = chosen[0]["uid"] if len(chosen) > 0 else ""
-    dual_cam.labels[0] = f"{chosen[0]['name']} ({chosen[0]['model']})" if chosen else "OFF"
-    dual_cam.labels[1] = "OFF"
-    # Chỉ bật 1 cam mặc định để đạt full FPS, không nghẽn Hub USB
-    dual_cam.start(uid0=uid0, uid1="", parallel=True)
+    chosen = startup_cameras(available_cameras, SampleStore(PICK_SAMPLE_DB).points())
+    uids = [chosen[i]["uid"] if i < len(chosen) else "" for i in range(2)]
+    for slot in range(2):
+        dual_cam.labels[slot] = (
+            f"{chosen[slot]['name']} ({chosen[slot]['model']})" if slot < len(chosen) else "OFF"
+        )
+    # Bật cả 2 camera khi có đủ thiết bị; nếu USB bị nghẽn, đổi sang chế độ luân phiên trên web.
+    dual_cam.start(uid0=uids[0], uid1=uids[1], parallel=True)
     telemetry = asyncio.create_task(poll_serial_status())
     try:
         yield

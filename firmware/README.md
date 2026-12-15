@@ -4,15 +4,54 @@ Thư mục này chứa firmware chính thức và file tham chiếu phần cứn
 
 ## Cấu trúc
 - `smart_logistics_esp32/smart_logistics_esp32.ino`: **Firmware chính thức** cho hệ thống phân loại bưu kiện thông minh (đồng bộ 100% giao thức UART với `backend/app/hardware/esp32_serial.py`).
+- `pin_probe/pin_probe.ino`: Sketch chẩn đoán đấu dây. Quét I2C và đọc encoder, cảm biến; không điều khiển servo hay băng tải.
+- `bringup_test.py`: Bài thử có hướng dẫn cho servo, băng tải, encoder và cảm biến. Chạy qua `chay_thu_phan_cung.bat` (toàn bộ) hoặc `chay_thu_lai.bat` (nạp firmware rồi thử băng tải) ở thư mục gốc.
 - `reference/robot_teaching_web.ino`: File `.ino` mẫu gốc giữ nguyên để đối chiếu sơ đồ chân dây và cấu hình thiết bị.
 
 ## Tóm tắt kết nối phần cứng
-- **PCA9685 (I2C `0x40`):** `SDA = GPIO 10`, `SCL = GPIO 11` → 5 servo cánh tay (`0..4`):
-  - `0: Base`, `1: Shoulder (TD-8135MG 35kg, giới hạn xung 1000..2000 µs)`, `2: Elbow`, `3: Wrist`, `4: Tool Rotate`.
-- **Servo kẹp (ID `5: Gripper`):** xuất PWM trực tiếp trên **`GPIO 7`** của ESP32-S3 (LEDC 50 Hz, 14-bit, `470..2400 µs`).
+- **PCA9685 (I2C `0x40`):** `SDA = GPIO 8`, `SCL = GPIO 9` → 6 servo ở kênh `{0,1,2,3,7,5}` (servo 4 xoay kẹp ở kênh 7 vì giắc đã dời khi tìm lỗi ngày 10/12/2026), xung `470..2400 µs`, riêng vai (servo 35 kg) `1000..2000 µs`:
+  - Số servo trong lệnh: `0: Base`, `1: Shoulder`, `2: Elbow`, `3: Wrist`, `4: Tool Rotate`, `5: Gripper`.
+  - Đây là mô hình **kẹp đen**. Mô hình **kẹp trắng** dùng `SDA = GPIO 10`, `SCL = GPIO 11` và kênh `{0,1,8,3,4,5}`.
 - **BTS7960 (Động cơ băng tải JGB37-545):** `RPWM = GPIO 2`, `LPWM = GPIO 4` (`R_EN/L_EN = 5V`, PWM 5 kHz 8-bit).
 - **Hall Encoder (330 PPR):** `ENC_A = GPIO 5`, `ENC_B = GPIO 6` (PCNT 4x quadrature + PID).
-- **Cảm biến tiệm cận LM393:** tín hiệu số `DO` vào `GPIO 19` khi dùng cổng USB-to-UART, hoặc `GPIO 18` khi bật USB CDC native (Active-LOW, debounce 80 ms). Dùng chung GND và bảo đảm chân DO tương thích mức 3,3 V.
+- **Hai cảm biến tiệm cận (Active-LOW, debounce 80 ms):** cảm biến 1 (B, cạnh cột gỗ gắn camera) vào `GPIO 19`, cảm biến 2 (A, cạnh hộp nguồn và ống nhựa trắng) vào `GPIO 20`, khi dùng cổng USB-to-UART. Nếu bật USB CDC native, cảm biến 1 chuyển sang `GPIO 18` và cảm biến 2 không dùng được. Dùng chung GND. Đo chân tín hiệu khi không có vật: không được vượt 3,3 V.
+  - Cảm biến 2 báo `SENSOR2:BLOCK`/`SENSOR2:CLEAR` và các trường `gpio2`, `level2`, `active2` trong `SENSOR:STATUS`. Cả hai cảm biến chỉ báo sự kiện; chu trình tự động dừng băng bằng camera qua `SORT:HOLD`.
+  - Dây của một số servo có khớp nối giữa đường gần đế tay. Ngày 10/12/2026 servo 2 và 4 ngừng chạy dù `ARM:DIAG` bình thường, rồi chạy lại sau khi kiểm tra các khớp nối này. Gặp lại thì xem khớp nối trước khi nghi servo hỏng.
+  - Không cắm cảm biến vào `GPIO 0`. Tín hiệu LOW ở chân này lúc khởi động giữ ESP32 ở chế độ chờ nạp. Chạy `chay_xem_gpio0.bat` để kiểm tra.
+  - Đế ESP32 có jack nguồn tròn. Rút cả jack này lẫn USB mới ngắt hết điện của ESP32 và PCA9685.
+  - Chạy `chay_nap_thu_cam_bien.bat` để nạp firmware và xác định cảm biến nào nằm ở chân nào.
+
+## Hằng số cần chỉnh theo mô hình
+
+Các hằng số nằm ở đầu `smart_logistics_esp32.ino`:
+
+| Hằng số | Mặc định | Ý nghĩa |
+| :--- | :--- | :--- |
+| `SDA_PIN`, `SCL_PIN`, `SERVO_CHANNELS` | `8`, `9`, `{0,1,2,3,7,5}` | Đấu nối PCA9685 |
+| `SERVO_MIN_US`, `SERVO_MAX_US` | `470`, `2400`; riêng vai `1000`, `2000` | Xung ứng với 0° và 180° của từng khớp |
+| `HOME_DEFINED`, `HOME_ANGLES` | `1`, `{77,77,100,78,90,90}` | Góc HOME của mô hình kẹp đen. Đặt `HOME_DEFINED = 0` để khóa lệnh `HOME` khi chưa có góc phù hợp |
+| `HOME_ON_BOOT` | `0` | `1` để tự về HOME khi khởi động |
+
+Với `HOME_ON_BOOT = 0`, firmware không phát xung mới khi khởi động. Nếu chỉ ESP32 khởi động lại còn PCA9685 vẫn có nguồn, servo giữ góc cũ và firmware đọc lại góc đó.
+
+Servo không báo vị trí về ESP32. Sau khi cấp nguồn mới, `GETPOS` trả 90° cho khớp chưa được cấp xung, và đó là giá trị tạm. Lệnh đầu tiên tới một khớp làm khớp đó đi thẳng tới góc lệnh ở tốc độ tối đa của servo, kể cả khi bấm `−`/`+` trên web. Giữ khoảng trống quanh tay ở lần đầu.
+
+- Khi `HOME_DEFINED = 0`, `HOME` trả `ERROR:ARM_HOME_NOT_SET` cho tới khi nhận `SETHOME`. `SETHOME` mất khi ESP32 khởi động lại.
+- `RUN`, `ARM:MOVE` và `SORT:ARM` trả `ERROR:ARM_POSE_UNKNOWN` cho tới khi cả sáu khớp đã được cấp xung, thường là sau `HOME`.
+- `HOME` đi lần lượt từng khớp khi còn khớp chưa được cấp xung.
+- `ENC:RAW` trả số cạnh đếm riêng của dây encoder A và B. Khi băng chạy, hai số phải cùng tăng và gần bằng nhau, `count` (có dấu) gần bằng tổng của chúng. `b_high`/`b_low` là mức của B tại cạnh lên của A; chia gần đều hai phía nghĩa là A và B không lệch pha đúng.
+- `ARM:RELEASE` tắt xung cả sáu khớp và trả `ARM:RELEASED`. Chỉ gửi khi nguồn servo đã tắt hoặc có người đỡ tay, vì tay sẽ mất lực. Dùng trước khi bật nguồn servo để sáu khớp không cùng chạy.
+- `ARM:DIAG` có thêm `outputs=` (sáu khớp, `1` là đang có xung) và `home_set=`.
+
+Đổi bảng xung của một khớp làm cùng một góc ra vị trí khác. Dạy lại các tư thế đã lưu sau khi đổi.
+
+### Tốc độ băng tải
+
+- `BELT:SPEED:<%>` đặt mục tiêu 0,85 RPM cho mỗi phần trăm ở trục ra, nên 100% là 85 RPM. Mặc định là 60 RPM.
+- Hệ số mặc định `Kp = 0,15`, `Ki = 0,4`, `Kd = 0`, chọn từ lần thử trên máy ngày 2026-12-10: mục tiêu 26 RPM cho trung bình 26,7 (23–34), mục tiêu 60 RPM cho trung bình 60,6 (47–68). `BELT:PID:<Kp>,<Ki>,<Kd>` đổi tạm tới khi ESP32 khởi động lại.
+- Lực nền tính từ `BELT_DUTY_OFFSET`, `BELT_DUTY_PER_RPM` và `BELT_START_DUTY`. Đo lại khi đổi động cơ, nguồn hoặc độ căng băng.
+- Khi encoder báo dưới 5 RPM, firmware giữ lực nền và không để PID tăng lực. `BELT_STALL` chỉ báo lỗi, không tự dừng băng.
+- Bản trước cấu hình hai kênh PCNT cùng chiều nên RPM luôn gần 0. Số RPM ghi lại từ bản đó không dùng được.
 
 ## Hướng dẫn nạp code (Arduino IDE)
 1. Cài Board package: **esp32 by Espressif Systems (phiên bản 3.x)**.

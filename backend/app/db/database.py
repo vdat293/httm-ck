@@ -28,6 +28,11 @@ DEFAULT_ZONE_TRAJECTORIES: dict[str, tuple[str, str]] = {
 }
 
 
+def is_untaught_trajectory(steps_payload: str) -> bool:
+    """Đúng nếu chuỗi góc vẫn là kịch bản mặc định, chưa được dạy trên mô hình thật."""
+    return any(steps_payload.strip() == steps for _, steps in DEFAULT_ZONE_TRAJECTORIES.values())
+
+
 def build_engine(database_url: str | None = None):
     url = database_url or settings.database_url
     connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}

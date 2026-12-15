@@ -43,3 +43,9 @@ test_server/pick_setup.json
 test_server/belt_background.json
 test_server/arm_setup.json
 test_server/pick_samples.sqlite3*
+
+# Local backups & hardware bringup logs
+*.bak
+output/bringup_*.log
+output/esp32_flash_backup_*/
+output/teaching_backup_*/

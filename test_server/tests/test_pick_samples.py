@@ -108,3 +108,16 @@ def test_sample_saves_camera_anchor_two_photos_and_fresh_pose(monkeypatch, tmp_p
     assert client.get("/api/pick/samples/preview").status_code == 409
     assert client.delete(f"/api/pick/samples/{samples[0]}").status_code == 200
     assert client.get(f"/api/pick/samples/{samples[0]}/image").status_code == 404
+
+
+def test_startup_puts_taught_camera_in_first_slot():
+    cameras = [{"uid": uid} for uid in ("cam0", "cam1", "cam2")]
+
+    def slots(*taught):
+        return [c["uid"] for c in server.startup_cameras(cameras, [{"camera_uid": uid} for uid in taught])]
+
+    assert slots() == ["cam0", "cam1"]
+    assert slots("cam1") == ["cam1", "cam0"]
+    assert slots("cam0", "cam2") == ["cam2", "cam0"]
+    assert slots("missing") == ["cam0", "cam1"]
+    assert server.startup_cameras([], []) == []

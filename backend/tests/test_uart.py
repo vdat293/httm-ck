@@ -11,7 +11,8 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app.api import routes
-from app.db.database import build_engine, get_db, init_db
+from app.db.database import DEFAULT_ZONE_TRAJECTORIES, build_engine, get_db, init_db
+from app.db.models import ZoneTrajectory
 from app.hardware import serial_transport
 from app.hardware.esp32_serial import ESP32SerialClient
 from app.main import app
@@ -111,6 +112,10 @@ def test_parcel_requires_matching_ack_and_done_and_cable_loss_is_not_replayed(tm
     monkeypatch.setattr(routes, "esp32_client", client)
     engine = build_engine(f"sqlite:///{tmp_path / 'uart.db'}")
     init_db(engine)
+    with Session(engine) as db:
+        for zone in ("BAC", "NAM"):
+            db.get(ZoneTrajectory, zone).steps_payload = "77,77,100,78,90,90"
+        db.commit()
 
     def test_database():
         with Session(engine) as db:
@@ -151,3 +156,30 @@ def test_parcel_requires_matching_ack_and_done_and_cable_loss_is_not_replayed(tm
     client._receive_line(old_handle, f"DONE:{command_id}")
     assert not client.ready and status(second) == "MANUAL_REVIEW"
     assert sum(command.startswith(f"RUNID:{command_id}:") for command in wire.commands) == 1
+
+
+def test_real_robot_refuses_untaught_default_trajectories(tmp_path, monkeypatch):
+    client, wire = synchronized_device()
+    monkeypatch.setattr(routes, "esp32_client", client)
+    engine = build_engine(f"sqlite:///{tmp_path / 'untaught.db'}")
+    init_db(engine)
+
+    def test_database():
+        with Session(engine) as db:
+            yield db
+
+    monkeypatch.setitem(app.dependency_overrides, get_db, test_database)
+    http = TestClient(app)
+    for payload, zone in (("BAC-1", "BAC"), ("DN-1", "TRUNG"), ("HCM-1", "NAM"), ("UNKNOWN-1", "ERROR")):
+        assert zone in DEFAULT_ZONE_TRAJECTORIES
+        result = http.post("/api/parcels/decode-text", json={"raw_text": payload}).json()
+        assert result["parcel"]["zone"] == zone
+        assert result["parcel"]["status"] == "MANUAL_REVIEW"
+        assert not result["robot_dispatched"] and result["robot_command_id"] is None
+        assert result["robot_reply"].startswith(f"ERROR:TRAJECTORY_NOT_TAUGHT: Khay {zone}")
+    assert not any(command.startswith("RUN") for command in wire.commands)
+
+    with Session(engine) as db:
+        db.get(ZoneTrajectory, "BAC").steps_payload = "77,77,100,78,90,90"
+        db.commit()
+    assert http.post("/api/parcels/decode-text", json={"raw_text": "BAC-2"}).json()["robot_reply"] == "SENT"

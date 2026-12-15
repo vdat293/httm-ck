@@ -45,18 +45,17 @@ flowchart LR
 
 | Thiết bị | Chân / Giao tiếp | Ghi chú |
 | :--- | :--- | :--- |
-| **PCA9685** (5 Servo Robot Arm) | I2C `0x40`, `SDA = GPIO 10`, `SCL = GPIO 11` | 50 Hz; 5 kênh: `0:Base`, `1:Shoulder (TD-8135MG 35kg)`, `2:Elbow`, `3:Wrist`, `4:Tool Rotate` |
-| **Servo kẹp (S5 Gripper)** | `GPIO 7` (LEDC 50 Hz, 14-bit) | Xuất xung trực tiếp từ ESP32-S3 (`470..2400 µs`) |
+| **PCA9685** (6 servo) | I2C `0x40`, `SDA = GPIO 8`, `SCL = GPIO 9` (mô hình kẹp đen) | 50 Hz, `470..2400 µs`, riêng vai `1000..2000 µs`; kênh `0:Base`, `1:Shoulder (35 kg)`, `2:Elbow`, `3:Wrist`, `7:Tool Rotate` (servo 4, giắc đã dời khi tìm lỗi), `5:Gripper` |
 | **BTS7960** (Cầu H băng tải) | `RPWM = GPIO 2`, `LPWM = GPIO 4` | PWM 5 kHz, 8-bit (`0..255`); `R_EN/L_EN` nối 5V |
 | **Encoder JGB37-545** | `ENC_A = GPIO 5`, `ENC_B = GPIO 6` | Hall sensor, `330 PPR` (11 PPR × 1:30 gearbox), dùng PCNT + PID |
-| **Cảm biến tiệm cận LM393** | `GPIO 19` | Active-LOW (`LOW` = có bưu kiện, debounce 80 ms) |
+| **Hai cảm biến tiệm cận** | `GPIO 19` (cảm biến 1, cạnh cột gỗ gắn camera), `GPIO 20` (cảm biến 2, cạnh hộp nguồn) | Active-LOW (`LOW` = có bưu kiện, debounce 80 ms). Cả hai chỉ báo trạng thái, băng dừng theo camera |
 | **Giao tiếp PC / Backend** | UART `115200 baud` | Line-based (`\n`), RX buffer 1024 bytes |
 
 ### 3.2. Giao thức UART chính
 
 * **ESP32 → Python:**
   * `READY`, `PONG`, `DONE`, `ERROR:<msg>`, `LOG:<msg>`
-  * `SENSOR:BLOCK` / `SENSOR:CLEAR`
+  * `SENSOR:BLOCK` / `SENSOR:CLEAR` (GPIO 19), `SENSOR2:BLOCK` / `SENSOR2:CLEAR` (GPIO 20)
   * `DETECT` (yêu cầu Python chụp ảnh & phân loại)
   * `BELT_STATUS:rpm=<r>,duty=<d>,state=<S>`
   * `POS_CURRENT:b,s,e,w,t,g`
