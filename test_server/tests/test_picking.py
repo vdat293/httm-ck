@@ -186,14 +186,21 @@ def test_detect_only_picks_fresh_stable_frames_and_estop_cancels(monkeypatch):
         assert controller.state == "picking"
         controller.on_serial("SORT:DONE")
         assert controller.state == "waiting"
+        assert controller.completed == 1
 
         frame_time = None
+        await confirm_camera_hold()
+        await asyncio.wait_for(controller.worker, timeout=1)
+        assert commands[-1].startswith("SORT:PICK:")
+        controller.on_serial("SORT:DONE")
+        assert controller.completed == 2 and controller.state == "waiting"
+
         await confirm_camera_hold()
         worker = controller.worker
         controller.stop()
         await asyncio.gather(worker, return_exceptions=True)
         assert commands[-1] == "STOP"
-        assert sum(command.startswith("SORT:PICK:") for command in commands) == 1
+        assert sum(command.startswith("SORT:PICK:") for command in commands) == 2
 
         controller.start(PickVision(setup))
         controller.on_serial("SORT:READY")
@@ -212,7 +219,7 @@ def test_detect_only_picks_fresh_stable_frames_and_estop_cancels(monkeypatch):
         assert controller.state == "fault"
         assert controller.message == pick_controller.VISION_ERRORS["scene_changed"]
         assert commands[-1] == "STOP"
-        assert sum(command.startswith("SORT:PICK:") for command in commands) == 1
+        assert sum(command.startswith("SORT:PICK:") for command in commands) == 2
 
     asyncio.run(exercise())
 

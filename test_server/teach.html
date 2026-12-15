@@ -1,0 +1,576 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Dạy điểm và nội suy 6 góc</title>
+    <style>
+      [hidden] {
+        display: none !important;
+      }
+      :root {
+        color-scheme: dark;
+        --bg: #0a111d;
+        --card: #111e30;
+        --line: #293e56;
+        --dim: #a7bbd2;
+        --teal: #53e1c0;
+        --gold: #ffcc69;
+        --blue: #78ccff;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: #edf5ff;
+        font:
+          15px/1.5 system-ui,
+          sans-serif;
+        font-variant-numeric: tabular-nums;
+      }
+      a {
+        color: var(--blue);
+        text-decoration: none;
+      }
+      a:hover {
+        text-decoration: underline;
+      }
+      main,
+      header > div {
+        max-width: 1340px;
+        margin: auto;
+        padding: 0 24px;
+      }
+      header {
+        background: #0e1929;
+        position: sticky;
+        top: 0;
+        z-index: 3;
+        border-bottom: 1px solid var(--line);
+      }
+      header > div,
+      .row,
+      .bar {
+        display: flex;
+        gap: 12px;
+        align-items: center;
+        flex-wrap: wrap;
+      }
+      header > div {
+        padding-block: 12px;
+      }
+      .bar {
+        justify-content: space-between;
+      }
+      .grow {
+        flex: 1;
+      }
+      .tag {
+        font-size: 13px;
+        font-weight: 650;
+        color: var(--teal);
+        padding: 5px 10px;
+        background: #10332f;
+        border-radius: 7px;
+      }
+      h1,
+      h2,
+      p {
+        margin: 0;
+      }
+      h1 {
+        font-size: clamp(23px, 3vw, 32px);
+        letter-spacing: -0.8px;
+      }
+      h2 {
+        font-size: 18px;
+      }
+      p,
+      small,
+      .dim {
+        color: var(--dim);
+      }
+      small {
+        font-size: 13px;
+      }
+      button,
+      select,
+      input {
+        background: #1c2d44;
+        border: 1px solid #3b5570;
+        border-radius: 8px;
+        padding: 10px 13px;
+        color: inherit;
+        font: inherit;
+        font-weight: 600;
+        max-width: 100%;
+      }
+      button,
+      select {
+        cursor: pointer;
+      }
+      button:hover:enabled {
+        border-color: var(--teal);
+        filter: brightness(1.12);
+      }
+      button:disabled {
+        cursor: not-allowed;
+        opacity: 0.44;
+      }
+      button:focus-visible,
+      input:focus,
+      select:focus {
+        outline: 2px solid var(--blue);
+      }
+      .primary {
+        background: var(--teal);
+        color: #092528;
+        border-color: transparent;
+      }
+      .danger {
+        background: #99243d;
+        border-color: #e7677e;
+        color: white;
+      }
+      .warn {
+        color: var(--gold);
+      }
+      .ok {
+        color: var(--teal);
+      }
+      .intro {
+        margin: 24px 0 18px;
+      }
+      .intro p {
+        margin-top: 4px;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: minmax(0, 1.45fr) minmax(365px, 1fr);
+        gap: 18px;
+        align-items: start;
+      }
+      section {
+        background: var(--card);
+        border: 1px solid var(--line);
+        border-radius: 15px;
+        padding: 18px;
+        min-width: 0;
+      }
+      .stack {
+        display: grid;
+        gap: 16px;
+        min-width: 0;
+      }
+      .stage {
+        position: relative;
+        overflow: hidden;
+        background: #050b13;
+        border-radius: 10px;
+        margin: 14px 0;
+        aspect-ratio: 4/3;
+      }
+      .stage img,
+      .stage canvas {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        display: block;
+      }
+      .stage canvas {
+        touch-action: manipulation;
+      }
+      .frozen canvas {
+        cursor: crosshair;
+      }
+      #badge {
+        position: absolute;
+        left: 12px;
+        top: 12px;
+        font-size: 12px;
+        font-weight: 750;
+        background: #06121edb;
+        color: white;
+        padding: 5px 10px;
+        border-radius: 6px;
+        pointer-events: none;
+      }
+      #coord {
+        font-family: ui-monospace, monospace;
+        font-size: 14px;
+        color: var(--gold);
+      }
+      .actions button {
+        flex: auto;
+      }
+      .hint {
+        border-left: 3px solid var(--blue);
+        background: #112b40;
+        padding: 11px 14px;
+        margin-top: 14px;
+        border-radius: 5px;
+        font-size: 14px;
+      }
+      #group {
+        width: 160px;
+      }
+      label {
+        color: var(--dim);
+        font-size: 14px;
+      }
+      input,
+      select {
+        color: white;
+      }
+      #joints {
+        display: grid;
+        grid-template-columns: 1fr 84px 88px;
+        align-items: center;
+        margin: 12px 0;
+      }
+      #joints > * {
+        padding: 9px 4px;
+        border-bottom: 1px solid var(--line);
+      }
+      #joints b,
+      #joints strong {
+        text-align: right;
+        font-size: 17px;
+      }
+      #joints strong {
+        color: var(--teal);
+      }
+      #joints small:not(:first-child) {
+        text-align: right;
+      }
+      #joints span em {
+        font-style: normal;
+        color: var(--dim);
+        font-size: 13px;
+        margin-right: 9px;
+      }
+      #xyz,
+      #predictNote,
+      #issue {
+        font-size: 14px;
+        margin-top: 8px;
+      }
+      #issue:empty {
+        display: none;
+      }
+      #controls {
+        margin-top: 12px;
+      }
+      details {
+        border-top: 1px solid var(--line);
+        padding-top: 12px;
+        margin-top: 14px;
+      }
+      summary {
+        cursor: pointer;
+        font-weight: 600;
+      }
+      #moves {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 8px;
+        margin-top: 10px;
+      }
+      #moves div {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 4px;
+      }
+      #moves button {
+        padding: 6px 11px;
+      }
+      #coverage {
+        font-size: 14px;
+        margin: 8px 0 12px;
+      }
+      .legend {
+        display: flex;
+        gap: 15px;
+        font-size: 13px;
+        flex-wrap: wrap;
+        color: var(--dim);
+      }
+      .legend i {
+        color: var(--blue);
+        font-style: normal;
+      }
+      .legend i:nth-child(2) {
+        color: var(--teal);
+      }
+      .legend i:last-child {
+        color: var(--gold);
+      }
+      #library {
+        margin: 18px 0 36px;
+      }
+      .scroll {
+        overflow-x: auto;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        text-align: left;
+        white-space: nowrap;
+        font-size: 14px;
+      }
+      th,
+      td {
+        padding: 10px 12px;
+        border-bottom: 1px solid var(--line);
+      }
+      th {
+        font-weight: 500;
+        color: var(--dim);
+      }
+      td img {
+        width: 72px;
+        display: block;
+        border-radius: 5px;
+      }
+      td button {
+        font-size: 13px;
+        padding: 6px 10px;
+      }
+      tr.used {
+        background: #103a38;
+      }
+      #empty {
+        padding: 20px 0 6px;
+      }
+      dialog {
+        width: min(92%, 800px);
+        border: 1px solid var(--line);
+        border-radius: 14px;
+        background: var(--card);
+        color: inherit;
+      }
+      dialog::backdrop {
+        background: #01050cbb;
+      }
+      dialog canvas {
+        width: 100%;
+        margin-top: 10px;
+      }
+      #stop {
+        margin-left: auto;
+      }
+      @media (max-width: 900px) {
+        .grid {
+          grid-template-columns: 1fr;
+        }
+        main,
+        header > div {
+          padding-inline: 12px;
+        }
+        section {
+          padding: 13px;
+        }
+        .intro {
+          margin: 15px 0;
+        }
+        header > div {
+          gap: 7px;
+        }
+        #link {
+          font-size: 13px;
+        }
+        .tag {
+          font-size: 12px;
+        }
+        #stop {
+          padding: 7px 9px;
+          font-size: 14px;
+        }
+        #moves {
+          grid-template-columns: repeat(2, 1fr);
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div>
+        <a id="link" href="/">← Bảng điều khiển</a><a href="/train-tay">Train tay</a><span id="serial" class="tag">Đang kết nối…</span
+        ><button class="danger" id="stop">Dừng khẩn cấp</button>
+      </div>
+    </header>
+    <main>
+      <div class="bar intro">
+        <div>
+          <h1>Dạy điểm và nội suy 6 góc</h1>
+          <p>Ghép một điểm trên ảnh với tư thế tay tại thời điểm chụp.</p>
+        </div>
+        <div class="row">
+          <label
+            >Camera
+            <select id="slot">
+              <option value="0">01</option>
+              <option value="1">02</option>
+            </select></label
+          >
+          <label
+            >Bộ mẫu
+            <input id="group" list="groups" value="Mặc định" maxlength="60" autocomplete="off" /></label
+          ><datalist id="groups"></datalist>
+        </div>
+      </div>
+      <div class="grid">
+        <section>
+          <div class="bar">
+            <h2>Băng chuyền</h2>
+            <span id="coord">X — &nbsp; Y — px</span>
+          </div>
+          <div class="stage" id="stage">
+            <img id="image" alt="Ảnh băng chuyền" /><canvas id="overlay" width="640" height="480"></canvas
+            ><span id="badge">● TRỰC TIẾP</span>
+          </div>
+          <div class="row actions">
+            <button id="capture" class="primary">Chụp ảnh + 6 góc</button
+            ><button id="preview">Chụp để nội suy</button><button id="back" disabled>Trực tiếp</button>
+          </div>
+          <div class="hint" id="trialPanel">
+            <div class="row">
+              <button id="trial" class="primary">Dạy Auto · Ghi tâm trụ</button>
+              <button id="cancelTrial" hidden>Hủy mẫu</button>
+            </div>
+            <p id="trialHelp">Dừng băng, đặt trụ tím tại một góc vùng gắp, để tay máy ngoài ảnh rồi ghi tâm.
+              Tiếp theo ghi góc gắp và góc nâng. Các nút ghi chỉ đọc dữ liệu.</p>
+          </div>
+          <div class="hint" id="verification">
+            <div class="bar">
+              <b id="viewState">Đang kiểm tra khung camera…</b> <button id="recheck">Kiểm tra lại</button>
+            </div>
+            <p id="objectState"></p>
+            <p id="tagState"></p>
+            <button id="newRef" hidden>Lưu khung gốc cho bộ mới</button>
+            <small
+              >Tự ưu tiên ArUco, dự phòng bằng 5 mốc tự nhiên. Vùng xanh dùng mẫu có cả góc gắp và góc nâng.</small
+            >
+            <details>
+              <summary>Hướng dẫn đặt mã ArUco</summary>
+              <div class="bar" style="margin: 10px 0">
+                <a href="/teach/aruco.pdf" target="_blank" rel="noopener">Tải bản in A4 · 4 mã ↗</a>
+                <label><input id="guide" type="checkbox" /> Hiện gợi ý trên ảnh</label>
+              </div>
+              <p>
+                Chọn một bộ 0–3. Dán phẳng trên giá cố định cùng mặt phẳng quanh vùng gắp, theo thứ tự các ô
+                xanh. Giữ trống các ô cam và không dán lên băng chạy.
+              </p>
+              <p style="margin-top: 8px">
+                Khi băng dừng và ảnh trực tiếp thấy đủ bốn mã cùng năm mốc gốc, hệ thống tự lưu một lần sau ba
+                ảnh ổn định. Giữ nguyên vị trí mã. Nếu bị che, hệ thống thử dùng mốc tự nhiên và dừng tính góc
+                khi hai cách đo mâu thuẫn.
+              </p>
+            </details>
+          </div>
+          <div class="hint" id="message" role="status">
+            Căn kẹp đúng điểm cần dạy, giữ tay đứng yên rồi chụp. Chọn tâm vật trên ảnh để lưu mẫu.
+          </div>
+          <div class="bar" id="controls" hidden>
+            <div class="row">
+              <label>X <input type="number" id="x" min="0" style="width: 78px" /></label
+              ><label>Y <input type="number" id="y" min="0" style="width: 78px" /></label>
+            </div>
+            <button id="save" class="primary" disabled>Lưu điểm mẫu</button>
+          </div>
+        </section>
+        <div class="stack">
+          <section>
+            <div class="bar">
+              <h2>Góc từng khớp</h2>
+              <span class="dim" id="stamp">ESP32</span>
+            </div>
+            <div id="joints"></div>
+            <p id="xyz"></p>
+            <p id="issue" class="warn"></p>
+            <p id="predictNote"></p>
+            <small>ESP32 báo góc lệnh. Vị trí cơ khí thực tế cần kiểm tra trực tiếp.</small>
+            <div id="poseEditor" style="margin-top:16px"></div>
+            <details id="jog">
+              <summary>Nhích tay thủ công</summary>
+              <p style="margin: 10px 0">
+                Nút − / + làm tay robot di chuyển thật. Kiểm tra khoảng trống trước khi nhấn.
+              </p>
+              <label
+                >Bước góc
+                <select id="step">
+                  <option>2</option>
+                  <option>5</option>
+                  <option>10</option>
+                </select>
+                ° · S5 luôn nhích 3°</label
+              >
+              <div id="moves"></div>
+            </details>
+          </section>
+          <section>
+            <div class="bar">
+              <h2>Vùng nội suy</h2>
+              <span class="tag" id="count">0 mẫu</span>
+            </div>
+            <p id="coverage"></p>
+            <div class="legend"><i>● Điểm đã lưu</i><i>△ Vùng nội suy</i><i>⊕ Điểm chọn</i></div>
+            <details>
+              <summary>Cách lấy mẫu chính xác</summary>
+              <p style="margin-top: 8px">
+                Dạy ít nhất 3 điểm không thẳng hàng. Nên thêm điểm ở bốn góc và giữa vùng gắp. Giữ cùng độ
+                cao, hướng vật và trạng thái kẹp. Đổi tên bộ mẫu khi di chuyển camera hoặc thay loại vật.
+              </p>
+              <p style="margin-top: 8px">
+                Chọn “Chụp để nội suy” rồi bấm vào ảnh để xem S0–S5. Hai mẫu đã gắp cho phép ước tính dọc đoạn
+                nối. Từ ba điểm không thẳng hàng, trang nội suy trong các tam giác. Kết quả không tự điều
+                khiển tay.
+              </p>
+            </details>
+          </section>
+        </div>
+      </div>
+      <section id="library">
+        <div class="bar">
+          <h2>Ảnh và góc đã lưu</h2>
+          <small id="source"></small>
+        </div>
+        <p id="trialNote" hidden>
+          Mẫu đã thử dùng tâm vật trước khi gắp và góc lúc kẹp. Bấm ảnh để xem góc nâng và thời điểm chụp.
+        </p>
+        <div class="scroll">
+          <table hidden id="table">
+            <thead>
+              <tr>
+                <th>Ảnh</th>
+                <th>Điểm</th>
+                <th>X, Y (px)</th>
+                <th>S0</th>
+                <th>S1</th>
+                <th>S2</th>
+                <th>S3</th>
+                <th>S4</th>
+                <th>S5</th>
+                <th>Thời gian</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody id="rows"></tbody>
+          </table>
+        </div>
+        <p id="empty">Chưa có điểm nào trong bộ mẫu này.</p>
+      </section>
+      <dialog id="photo">
+        <div class="bar"><b id="caption"></b><button id="close">Đóng</button></div>
+        <canvas id="large"></canvas>
+        <p id="photoXYZ"></p>
+      </dialog>
+    </main>
+    <script src="/arm.js"></script>
+    <script src="/teach.js"></script>
+  </body>
+</html>

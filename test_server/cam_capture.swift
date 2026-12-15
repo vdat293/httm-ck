@@ -6,7 +6,8 @@ import Foundation
 //   cam_capture --list
 //   cam_capture --dual <uid0> <uid1> [--parallel]
 // Outputs packets to stdout:
-//   [1-byte slot (0 or 1)][4-byte big-endian uint32 length][JPEG bytes]
+//   [channel][uint32 length][payload], big endian. Channels 0/1 carry VGA JPEG.
+ // Channels 2/3 carry [uint32 VGA length][VGA JPEG][detail JPEG] from one exposure.
 
 let args = CommandLine.arguments
 
@@ -47,15 +48,20 @@ let colorSpace = CGColorSpaceCreateDeviceRGB()
 let writeLock = NSLock()
 
 func emitFrame(slot: UInt8, pixelBuffer: CVPixelBuffer) {
-    let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
-    guard let jpeg = ciContext.jpegRepresentation(
-        of: ciImage,
-        colorSpace: colorSpace,
-        options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.78]
-    ) else { return }
-
-    var slotByte = slot
-    var len = UInt32(jpeg.count).bigEndian
+    let source = CIImage(cvPixelBuffer: pixelBuffer)
+    let hd = source.extent.width == 1920 && source.extent.height == 1080
+    // The UVC sensor's VGA mode is the central 4:3 crop of its widescreen mode.
+    let detail = hd ? source.cropped(to: CGRect(x: 240, y: 0, width: 1440, height: 1080))
+                            .transformed(by: CGAffineTransform(translationX: -240, y: 0)) : source
+    let preview = hd ? detail.transformed(by: CGAffineTransform(scaleX: 4/9, y: 4/9)) : source
+    func encode(_ image: CIImage, _ quality: Double) -> Data? {
+        ciContext.jpegRepresentation(of: image, colorSpace: colorSpace,
+            options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: quality])
+    }
+    guard let jpeg = encode(preview, 0.9) else { return }
+    let full = hd ? encode(detail, 0.94) : nil
+    var slotByte = full == nil ? slot : slot + 2
+    var len = UInt32(jpeg.count + (full.map { $0.count + 4 } ?? 0)).bigEndian
     var header = Data(capacity: 5)
     header.append(Data(bytes: &slotByte, count: 1))
     header.append(Data(bytes: &len, count: 4))
@@ -64,7 +70,14 @@ func emitFrame(slot: UInt8, pixelBuffer: CVPixelBuffer) {
     defer { writeLock.unlock() }
     do {
         try FileHandle.standardOutput.write(contentsOf: header)
-        try FileHandle.standardOutput.write(contentsOf: jpeg)
+        if let full = full {
+            var size = UInt32(jpeg.count).bigEndian
+            try FileHandle.standardOutput.write(contentsOf: withUnsafeBytes(of: &size) { Data($0) })
+            try FileHandle.standardOutput.write(contentsOf: jpeg)
+            try FileHandle.standardOutput.write(contentsOf: full)
+        } else {
+            try FileHandle.standardOutput.write(contentsOf: jpeg)
+        }
     } catch {
         exit(0)
     }
@@ -74,11 +87,14 @@ func makeSession(uid: String, delegate: AVCaptureVideoDataOutputSampleBufferDele
     guard !uid.isEmpty, let dev = AVCaptureDevice(uniqueID: uid) else { return nil }
     let sess = AVCaptureSession()
     sess.beginConfiguration()
-    if sess.canSetSessionPreset(.vga640x480) {
-        sess.sessionPreset = .vga640x480
-    }
     guard let inp = try? AVCaptureDeviceInput(device: dev), sess.canAddInput(inp) else { return nil }
     sess.addInput(inp)
+    // Only use this crop on the camera model whose framing has been checked.
+    if dev.modelID.contains("VendorID_19028 ProductID_21043") && sess.canSetSessionPreset(.hd1920x1080) {
+        sess.sessionPreset = .hd1920x1080
+    } else if sess.canSetSessionPreset(.vga640x480) {
+        sess.sessionPreset = .vga640x480
+    }
     let out = AVCaptureVideoDataOutput()
     out.alwaysDiscardsLateVideoFrames = true
     out.setSampleBufferDelegate(delegate, queue: DispatchQueue(label: label))

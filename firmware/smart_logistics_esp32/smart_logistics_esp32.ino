@@ -19,7 +19,7 @@
  *   Backend -> ESP32: PING, HOME, STOP, SERVO:<id>:<angle>, RUN:<step1>|<step2>|...,
  *                     NO_DETECT, RELEASE_OBJECT, BELT:START|STOP|DIR|SPEED|DUTY|PID|STATUS,
  *                     GETPOS, GETHOME, SETHOME, GETMAP, SETMAP, SETSPEED, SETPAUSE, SENSOR:STATUS
- *   Automatic sorting: SORT:POSE, SORT:ARM:<pose>, SORT:PING, SORT:HOLD, SORT:PICK:<steps>
+ *   Automatic sorting: SORT:POSE, SORT:ARM:<pose>, SORT:IR:<pose>, SORT:PING, SORT:HOLD, SORT:PICK:<steps>
  *   Sort replies: SORT:POSE:<pose>, SORT:READY, SORT:DONE
  *   Manual arm: ARM:CAPS, ARM:POSE, ARM:DIAG, ARM:RELEASE, ARM:MOVE:<pose>
  */
@@ -197,6 +197,8 @@ bool     scriptRunning    = false;
 enum MotionKind { MOTION_RUN, MOTION_ARM, MOTION_HOME, MOTION_SERVO };
 MotionKind motionKind = MOTION_RUN;
 bool     sortArmed        = false;
+bool     sortUsesIR       = false;
+const unsigned long SORT_IR_DEBOUNCE_MS = 20;
 unsigned long sortHeartbeatMs = 0;
 const unsigned long SORT_LINK_TIMEOUT_MS = 4500;
 bool hostHeartbeatEnabled = false;
@@ -647,7 +649,7 @@ bool parseRunCommand(const String &payload, bool calibrated = false) {
     start = bar + 1;
   }
   if (calibrated) {
-    if (count != 10) {
+    if (count != 10 && !(sortUsesIR && count == 13)) {
       errorMsg("INVALID_SORT_STEPS");
       return false;
     }
@@ -673,6 +675,7 @@ void finishTrackedRun(const char *reason) {
 void stopSystem() {
   scriptRunning = false;
   sortArmed = false;
+  sortUsesIR = false;
   noDetectPending = false;
   stopBelt();
   sysState = STATE_IDLE;
@@ -699,6 +702,13 @@ void executeNextStep() {
       return;
     }
     if (motionKind == MOTION_SERVO) return;
+    // Do not feed another parcel if the previous one is still on the beam.
+    if (automatic && sortUsesIR &&
+        (sensorStable == SENSOR_ACTIVE_LEVEL || digitalRead(SENSOR_PIN) == SENSOR_ACTIVE_LEVEL)) {
+      stopSystem();
+      errorMsg("IR_NOT_CLEAR");
+      return;
+    }
     startBelt();
     if (activeRunId.isEmpty()) sendMsg(automatic ? "SORT:DONE" : "DONE");
     else finishTrackedRun(nullptr);
@@ -750,14 +760,14 @@ void executeNextStep() {
 }
 
 // ==================== 8. XỬ LÝ CẢM BIẾN LM393 ====================
-void holdForCamera() {
+void holdForSort(bool fromIR) {
   stopBelt();
   sensorTriggerMs = millis();
   detectSentMs = sensorTriggerMs;
   noDetectPending = false;
   detectTimeoutReported = false;
   sysState = STATE_DETECTING;
-  sendMsg("SORT:HELD_CAMERA");
+  sendMsg(fromIR ? "SORT:HELD_IR" : "SORT:HELD_CAMERA");
   sendMsg("DETECT");
 }
 
@@ -783,8 +793,14 @@ void checkSensor() {
     sensorSample = level;
     sensorChangedMs = now;
   }
-  if (sensorSample != sensorStable && now - sensorChangedMs >= SENSOR_DEBOUNCE_MS) {
+  const unsigned long debounce = sortUsesIR ? SORT_IR_DEBOUNCE_MS : SENSOR_DEBOUNCE_MS;
+  if (sensorSample != sensorStable && now - sensorChangedMs >= debounce) {
     sensorStable = sensorSample;
+    if (sortArmed && sortUsesIR && sysState == STATE_IDLE && !scriptRunning &&
+        sensorStable == SENSOR_ACTIVE_LEVEL) {
+      holdForSort(true);
+      now = millis();
+    }
     sendMsg(sensorStable == SENSOR_ACTIVE_LEVEL ? "SENSOR:BLOCK" : "SENSOR:CLEAR");
   }
 
@@ -852,7 +868,7 @@ void handleSerialCommand(String cmd) {
     String reply = "SENSOR_LEVEL:gpio=" + String(SENSOR_PIN) +
                    ",level=" + String(level == LOW ? "LOW" : "HIGH") +
                    ",active=" + String(level == SENSOR_ACTIVE_LEVEL ? 1 : 0) +
-                   ",role=infeed";
+                   ",role=infeed,ir_sort=1";
     if (SENSOR2_PIN >= 0) {
       const int level2 = digitalRead(SENSOR2_PIN);
       reply += ",gpio2=" + String(SENSOR2_PIN) +
@@ -942,7 +958,8 @@ void handleSerialCommand(String cmd) {
     errorMsg("ARM_BUSY");
     return;
   }
-  if (cmd.startsWith("SORT:ARM:")) {
+  if (cmd.startsWith("SORT:ARM:") || cmd.startsWith("SORT:IR:")) {
+    const bool useIR = cmd.startsWith("SORT:IR:");
     if (sortArmed || sysState != STATE_IDLE || scriptRunning) {
       errorMsg("SORT_BUSY");
       return;
@@ -956,7 +973,7 @@ void handleSerialCommand(String cmd) {
       return;
     }
     uint16_t transit[SERVO_COUNT];
-    if (!parsePose(cmd.substring(9), transit)) {
+    if (!parsePose(cmd.substring(useIR ? 8 : 9), transit)) {
       errorMsg("SORT_TRANSIT");
       return;
     }
@@ -967,9 +984,13 @@ void handleSerialCommand(String cmd) {
       }
     }
     sortArmed = true;
+    sortUsesIR = useIR;
     sortHeartbeatMs = millis();
-    startBelt();
+    const bool occupied = useIR &&
+        (sensorStable == SENSOR_ACTIVE_LEVEL || digitalRead(SENSOR_PIN) == SENSOR_ACTIVE_LEVEL);
+    if (!occupied) startBelt();
     sendMsg("SORT:READY");
+    if (occupied) holdForSort(true);
     return;
   }
   if (cmd == "SORT:HOLD") {
@@ -978,7 +999,11 @@ void handleSerialCommand(String cmd) {
       errorMsg("SORT_BUSY");
       return;
     }
-    holdForCamera();
+    if (sortUsesIR) {
+      errorMsg("SORT_BUSY");
+      return;
+    }
+    holdForSort(false);
     return;
   }
   if (cmd.startsWith("SORT:PICK:")) {

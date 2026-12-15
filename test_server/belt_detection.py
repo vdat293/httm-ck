@@ -367,6 +367,19 @@ class BeltVision:
         return target
 
 
+def belt_glare(image, bbox):
+    """Reject reflections consisting almost entirely of green belt and clipped highlights."""
+    x1,y1,x2,y2 = bbox
+    crop = image[y1:y2,x1:x2]
+    if crop.size == 0:
+        return False
+    h,s,v = cv2.split(cv2.cvtColor(crop,cv2.COLOR_BGR2HSV))
+    belt = (h >= 70) & (h <= 105) & (s >= 34) & (v >= 70)
+    light = (v >= 215) & (s < 55)
+    return (belt.mean() > .54 and light.mean() > .10 and (belt | light).mean() > .935
+            and (v < 90).mean() < .01)
+
+
 class ParcelOBBLocator:
     """Optional YOLO11n-OBB parcel detector trained on both USB cameras."""
 
@@ -413,6 +426,7 @@ class ParcelOBBLocator:
         *,
         quad: list[list[float]] | None = None,
         conf: float = 0.35,
+        reject_glare: bool = False,
         allow_multiple: bool = True,
         select_index: int | None = None,
         include_contour: bool = False,
@@ -459,6 +473,8 @@ class ParcelOBBLocator:
                 continue
             x1, y1 = int(np.floor(pts[:, 0].min())), int(np.floor(pts[:, 1].min()))
             x2, y2 = int(np.ceil(pts[:, 0].max())), int(np.ceil(pts[:, 1].max()))
+            if reject_glare and belt_glare(image, (x1,y1,x2,y2)):
+                continue
             margin = 6
             is_partial = x1 <= margin or y1 <= margin or x2 >= w - margin or y2 >= h - margin
             obb_pts, angle_deg = _contour_obb(contour)
@@ -532,6 +548,7 @@ def locate_parcel_smart(
     belt_vision: BeltVision | None = None,
     *,
     detector: str = "auto",
+    reject_glare: bool = False,
     allow_multiple: bool = False,
     select_index: int | None = None,
     include_contour: bool = False,
@@ -544,6 +561,7 @@ def locate_parcel_smart(
         return yolo.locate(
             image,
             quad=quad,
+            reject_glare=reject_glare,
             allow_multiple=allow_multiple,
             select_index=select_index,
             include_contour=include_contour,

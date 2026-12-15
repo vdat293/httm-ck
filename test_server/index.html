@@ -172,7 +172,7 @@
     <div class="card-head">
       <div class="head-title">
         <svg viewBox="0 0 32 32" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><path d="m16 3 12 6v14l-12 6-12-6V9zM4 9l12 6 12-6M16 15v14M10 6l12 6v5"/></svg>
-        <h1>Kiểm thử phân loại bưu kiện</h1>
+        <a href="/">← Vận hành</a><h1>Thiết lập &amp; kiểm thử</h1>
       </div>
       <div class="row">
         <span id="connBadge" class="badge err">ESP32 chưa kết nối</span>
@@ -226,6 +226,7 @@
     <a href="#beltTest"><span class="step-num">3</span> Băng chuyền và IR</a>
     <a href="#armTeaching"><span class="step-num">4</span> Cánh tay và kẹp</a>
     <a href="#sampleTest"><span class="step-num">5</span> Dạy điểm mẫu &amp; Gắp thả</a>
+    <a href="/teach"><span class="step-num">◎</span> Chụp ảnh &amp; nội suy 6 góc</a>
     <a href="/detach"><span class="step-num">★</span> /detach · Gán mã vào vật</a>
   </nav>
 
@@ -409,8 +410,10 @@
     <p class="callout" id="armJointStatus" role="status">Đang kiểm tra kết nối ESP32.</p>
     <div class="row">
       <button id="armRead" disabled>Đọc góc hiện tại</button>
+      <a href="/teach">Chụp ảnh + 6 góc →</a>
       <button id="armHome" disabled>Về HOME</button>
     </div>
+    <div id="poseEditor" class="panel"></div>
     <div class="grid-2">
       <figure class="graphic">
         <svg viewBox="0 0 555 310" role="img" aria-labelledby="robotTitle">
@@ -528,6 +531,7 @@
   </section>
 
   <section class="card test-section" id="sampleTest" aria-labelledby="sampleHeading">
+    <p><a href="/teach">Mở trang chụp ảnh và nội suy 6 góc →</a></p>
     <h2 class="step-title" id="sampleHeading"><span class="step-num">5</span> Dạy điểm mẫu và nội suy tư thế gắp</h2>
     <div class="grid-2">
       <div class="panel stack">

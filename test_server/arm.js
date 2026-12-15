@@ -1,7 +1,176 @@
+// Shared by /console and /teach. Editing a target never sends a motion command.
+function createPoseEditor(run, onPose) {
+  const root = document.getElementById("poseEditor");
+  root.innerHTML = `
+    <style>
+      #poseEditor { display:grid; gap:10px; min-width:0; container-type:inline-size }
+      #poseEditor .poseFields {display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:8px}
+      #poseEditor label {display:grid;gap:4px;min-width:0;font-size:13px}
+      #poseEditor input {width:100%;min-width:0;padding:8px;font-size:16px;font-variant-numeric:tabular-nums}
+      #poseEditor input:invalid {border-color:#ffab69}
+      #poseEditor select {width:100%;min-width:0;max-width:100%}
+      #poseEditor .poseCurrent {font-variant-numeric:tabular-nums;color:var(--teal,var(--cyan))}
+      #poseEditor [role=status] {font-size:14px;overflow-wrap:anywhere}
+      #poseEditor [role=status].error {color:#ffb675}
+      @container (max-width: 540px) { #poseEditor .poseFields {grid-template-columns:repeat(3,minmax(0,1fr))} }
+    </style>
+    <strong>Đặt góc đích S0–S5</strong>
+    <small>Nhập từng góc hoặc dán cả dãy vào một ô, ví dụ [77, 77, 100, 78, 90, 90].</small>
+    <div class="poseFields"></div>
+    <select aria-label="Điền từ tư thế có sẵn" hidden></select>
+    <div class="row">
+      <button type="button" id="poseRead" disabled>Lấy góc hiện tại</button>
+      <button type="button" id="poseSave" disabled>Lưu tư thế</button>
+      <button type="button" class="primary" id="poseMove" disabled>Di chuyển mượt</button>
+    </div>
+    <small>S0–S3 đi cùng nhau, sau đó xoay S4 và chỉnh kẹp S5. Kiểm tra khoảng trống trên đường đi trước khi bấm.</small>
+    <small id="poseGate"></small>
+    <p role="status" id="poseFeedback"></p>`;
+  const find = selector => root.querySelector(selector);
+  const move = find("#poseMove"), read = find("#poseRead"), save = find("#poseSave");
+  const select = find("select"), feedback = find("#poseFeedback");
+  const storageKey = "httm.arm.poses.v1";
+  let initialized = false, permitted = false, locked = false, current = null, sources = [];
+  let pasteError = false, optionKey = null;
+  const valid = pose => Array.isArray(pose) && pose.length === 6 &&
+    pose.every(n => Number.isInteger(n) && n >= 0 && n <= 180);
+  const message = (text, error = false) => {
+    feedback.textContent = text;
+    feedback.classList.toggle("error", error);
+  };
+  const fields = ["Đế", "Vai", "Khuỷu", "Cổ tay", "Xoay kẹp", "Kẹp"].map((name, i) => {
+    const label = document.createElement("label");
+    label.innerHTML = `<span>S${i} · ${name}</span>
+      <input type="number" min="0" max="180" step="1" required aria-label="Góc đích S${i} · ${name}">
+      <small class="poseCurrent"></small>`;
+    find(".poseFields").append(label);
+    const input = label.querySelector("input");
+    input.oninput = () => {
+      initialized = true;
+      pasteError = false;
+      message(valid(target()) ? "" : "Nhập đủ 6 góc nguyên từ 0° đến 180°.", true);
+      refresh();
+    };
+    input.onpaste = event => {
+      const text = event.clipboardData.getData("text").trim();
+      if (/^\d+$/.test(text)) return;
+      event.preventDefault();
+      const raw = text.replace(/°(?=[,;|\s\]]|$)/g, "").replace(/^\[(.*)\]$/s, "$1").trim();
+      const parts = raw.split(/\s*[,;|]\s*|\s+/);
+      if (parts.length === 1 && /^\d+$/.test(raw)) {
+        input.value = raw;
+        input.oninput();
+      } else if (parts.every(p => /^\d+$/.test(p)) && valid(parts.map(Number))) {
+        fill(parts.map(Number), "Đã điền 6 góc từ nội dung dán.");
+      } else {
+        pasteError = true;
+        refresh();
+        message("Dãy chưa hợp lệ. Cần đúng 6 góc nguyên từ 0° đến 180°. Các ô vẫn giữ giá trị cũ.", true);
+      }
+    };
+    return input;
+  });
+  const target = () => fields.map(input => input.valueAsNumber);
+  function refresh() {
+    const pose = target();
+    fields.forEach((input, i) => {
+      input.disabled = locked;
+      input.nextElementSibling.textContent = current ? "Hiện " + current[i] + "°" : "—";
+    });
+    select.disabled = locked;
+    read.disabled = locked || !permitted;
+    save.disabled = locked || pasteError || !valid(pose);
+    move.disabled = locked || pasteError || !permitted || !current || !valid(pose) || pose.every((n,i) => n === current[i]);
+  }
+  function fill(pose, text) {
+    if (!valid(pose)) return;
+    initialized = true;
+    pasteError = false;
+    fields.forEach((input, i) => { input.value = pose[i]; });
+    message(text);
+    refresh();
+  }
+  function saved() {
+    try {
+      const data = JSON.parse(localStorage.getItem(storageKey) || "[]");
+      return data.filter(p => typeof p?.name === "string" && valid(p.pose));
+    } catch { return []; }
+  }
+  function presets(items) {
+    sources = items.filter(item => valid(item.pose));
+    const options = [...sources, ...saved()];
+    const key = JSON.stringify(options);
+    if (key === optionKey) return;
+    optionKey = key;
+    select.replaceChildren(new Option("Điền từ tư thế có sẵn…", ""));
+    for (const item of options) select.add(new Option(item.name, item.pose.join(",")));
+    select.hidden = !options.length;
+  }
+  select.onchange = () => {
+    if (!select.value) return;
+    fill(select.value.split(",").map(Number), "Đã điền " + select.selectedOptions[0].text + ".");
+    select.value = "";
+  };
+  save.onclick = () => {
+    const name = prompt("Tên tư thế lưu trên trình duyệt này")?.trim();
+    if (!name || !valid(target())) return;
+    const list = saved();
+    if (list.some(item => item.name === name) && !confirm("Ghi đè tư thế “" + name + "”?")) return;
+    try {
+      localStorage.setItem(storageKey, JSON.stringify([...list.filter(p => p.name !== name), {name, pose:target()}]));
+      presets(sources);
+      message("Đã lưu “" + name + "” trên trình duyệt này.");
+    } catch { message("Trình duyệt không cho lưu tư thế.", true); }
+  };
+  async function submit(path, body) {
+    const response = await fetch("/api/" + path, {
+      method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body),
+    });
+    const data = await response.json();
+    if (!response.ok || !valid(data.pose)) throw Error(typeof data.detail === "string" ? data.detail : "Chưa xác nhận được tư thế.");
+    current = data.pose;
+    onPose(data);
+    return data.pose;
+  }
+  read.onclick = () => run(async () => {
+    try { fill(await submit("arm/position", {}), "Đã điền 6 góc từ ESP32."); }
+    catch (e) { message(e.message, true); }
+  });
+  move.onclick = () => {
+    if (move.disabled) return;
+    const pose = target();
+    run(async () => {
+      message("Đang di chuyển đến [" + pose.join(", ") + "]…");
+      try {
+        const result = await submit("pick/move-pose", {pose});
+        if (!result.every((angle, i) => angle === pose[i])) throw Error("Góc phản hồi khác góc đích.");
+        message("ESP32 đã xác nhận [" + result.join(", ") + "]°.");
+      } catch (e) {
+        message("Chưa xác nhận đến đích. " + e.message, true);
+      }
+    });
+  };
+  presets([]);
+  return {
+    presets,
+    update(serial, allowed, busy, frozen = false) {
+      current = serial.uart_live && serial.servo_pose_reported && valid(serial.servo_angles) ? serial.servo_angles : null;
+      permitted = allowed && serial.arm_capability === "ready";
+      locked = busy;
+      find("#poseGate").textContent = frozen ? "Bấm Trực tiếp để di chuyển theo bộ góc đã điền."
+        : busy ? "" : !permitted ? "Cần ESP32 sẵn sàng, Auto tắt và băng đã dừng."
+        : !current ? "Bấm Lấy góc hiện tại để đọc tư thế ban đầu." : "";
+      if (!initialized && current) fill(current, "");
+      else refresh();
+    },
+  };
+}
+
 (() => {
   const el = id => document.getElementById(id);
   const axes = ["x", "y", "z"];
   const geometryForm = el("armGeometry");
+  if (!geometryForm) return; // /teach uses only the shared pose editor.
   const positionInputs = {};
   const jogButtons = [];
   const jointControls = [];
@@ -97,6 +266,13 @@
     element.classList.toggle("error", error);
   }
 
+  const editor = createPoseEditor(run, data => {
+    activeJoint = null;
+    hardware.servo_angles = data.pose;
+    hardware.servo_pose_reported = true;
+    showPosition(data);
+  });
+
   function update() {
     const safety = !loaded ? "Đang tải cấu hình cánh tay."
       : !hardware.connected ? "Kết nối ESP32 để điều khiển tay và kẹp."
@@ -105,6 +281,7 @@
       : hardware.belt_state !== "STOPPED" ? "Chờ ESP32 xác nhận băng chuyền đã dừng."
       : "";
     const canRead = !busy && !safety;
+    editor.update(hardware, canRead, busy);
     const canJog = canRead && setup.geometry && !geometryDirty && hardware.arm_capability === "ready";
     el("armRead").disabled = el("armReadReference").disabled = el("armHome").disabled = !canRead;
     el("armMove").disabled = !canJog;

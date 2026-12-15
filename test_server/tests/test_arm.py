@@ -114,3 +114,61 @@ def test_console_waits_for_home_completion_before_releasing_belt(monkeypatch):
     response = TestClient(server.app).post("/api/system/start")
     assert response.status_code == 200 and response.json()["ok"]
     assert commands == ["HOME", "RELEASE_OBJECT"]
+
+
+def test_six_angle_target_uses_confirmed_segments_then_wrist_and_gripper(monkeypatch):
+    uart = server.SerialManager()
+    uart.connected = True
+    uart.belt_state = "STOPPED"
+    uart.arm_capability = "ready"
+    current = [81, 47, 5, 78, 90, 90]
+    target = [77, 1, 5, 134, 84, 96]
+    commands = []
+
+    async def reply(command=None, prefix=None, expected=None, **kwargs):
+        if command:
+            commands.append(command)
+            if command.startswith("ARM:MOVE:"):
+                assert prefix == "ARM:DONE:"
+                assert max(abs(a-b) for a,b in zip(current, expected)) <= 14
+                assert expected[4:] == current[4:]
+            current[:] = expected
+        return current.copy()
+
+    uart.read_pose = reply
+    monkeypatch.setattr(server, "serial_mgr", uart)
+    client = TestClient(server.app)
+    def move(pose):
+        return client.post("/api/pick/move-pose", json={"pose": pose})
+
+    for invalid in (target[:-1], [181, *target[1:]], [-1, *target[1:]]):
+        assert move(invalid).status_code >= 400
+    uart.belt_state = "RUNNING"
+    assert move(target).status_code == 409
+    assert not commands
+    uart.belt_state = "STOPPED"
+    assert move(target).json()["pose"] == target
+    assert len(commands) == 6
+    assert commands[-3:] == ["ARM:MOVE:77,1,5,134,90,90", "SERVO:4:84", "SERVO:5:96"]
+    assert move(target).is_success and len(commands) == 6
+
+
+def test_six_angle_target_cannot_resume_after_stop(monkeypatch):
+    uart = server.SerialManager()
+    uart.connected = True
+    uart.belt_state = "STOPPED"
+    uart.arm_capability = "ready"
+    sent = []
+
+    async def reply(command=None, prefix=None, expected=None, **kwargs):
+        if command is None:
+            return [90] * 6
+        sent.append(command)
+        uart.interrupt_arm()
+        return expected
+
+    uart.read_pose = reply
+    monkeypatch.setattr(server, "serial_mgr", uart)
+    response = TestClient(server.app).post("/api/pick/move-pose", json={"pose": [20]*6})
+    assert response.status_code == 409
+    assert len(sent) == 1 and not uart.arm_busy

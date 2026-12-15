@@ -14,8 +14,8 @@ Thư mục này chứa firmware chính thức và file tham chiếu phần cứn
   - Đây là mô hình **kẹp đen**. Mô hình **kẹp trắng** dùng `SDA = GPIO 10`, `SCL = GPIO 11` và kênh `{0,1,8,3,4,5}`.
 - **BTS7960 (Động cơ băng tải JGB37-545):** `RPWM = GPIO 2`, `LPWM = GPIO 4` (`R_EN/L_EN = 5V`, PWM 5 kHz 8-bit).
 - **Hall Encoder (330 PPR):** `ENC_A = GPIO 5`, `ENC_B = GPIO 6` (PCNT 4x quadrature + PID).
-- **Hai cảm biến tiệm cận (Active-LOW, debounce 80 ms):** cảm biến 1 (B, cạnh cột gỗ gắn camera) vào `GPIO 19`, cảm biến 2 (A, cạnh hộp nguồn và ống nhựa trắng) vào `GPIO 20`, khi dùng cổng USB-to-UART. Nếu bật USB CDC native, cảm biến 1 chuyển sang `GPIO 18` và cảm biến 2 không dùng được. Dùng chung GND. Đo chân tín hiệu khi không có vật: không được vượt 3,3 V.
-  - Cảm biến 2 báo `SENSOR2:BLOCK`/`SENSOR2:CLEAR` và các trường `gpio2`, `level2`, `active2` trong `SENSOR:STATUS`. Cả hai cảm biến chỉ báo sự kiện; chu trình tự động dừng băng bằng camera qua `SORT:HOLD`.
+- **Hai cảm biến tiệm cận (Active-LOW)** cảm biến 1 (B, cạnh cột gỗ gắn camera) vào `GPIO 19`, cảm biến 2 (A, cạnh hộp nguồn và ống nhựa trắng) vào `GPIO 20`, khi dùng cổng USB-to-UART. Nếu bật USB CDC native, cảm biến 1 chuyển sang `GPIO 18` và cảm biến 2 không dùng được. Dùng chung GND. Đo chân tín hiệu khi không có vật: không được vượt 3,3 V.
+  - Cảm biến 2 báo `SENSOR2:BLOCK`/`SENSOR2:CLEAR` và các trường `gpio2`, `level2`, `active2` trong `SENSOR:STATUS`. Trên trang chính, `SORT:IR:<pose>` bật dừng băng bằng cảm biến 1 sau 20 ms tín hiệu ổn định. Cảm biến 2 chỉ báo sự kiện. Chế độ thủ công dùng 80 ms. Luồng thử theo camera riêng vẫn dùng `SORT:ARM` và `SORT:HOLD`.
   - Dây của một số servo có khớp nối giữa đường gần đế tay. Ngày 10/12/2026 servo 2 và 4 ngừng chạy dù `ARM:DIAG` bình thường, rồi chạy lại sau khi kiểm tra các khớp nối này. Gặp lại thì xem khớp nối trước khi nghi servo hỏng.
   - Không cắm cảm biến vào `GPIO 0`. Tín hiệu LOW ở chân này lúc khởi động giữ ESP32 ở chế độ chờ nạp. Chạy `chay_xem_gpio0.bat` để kiểm tra.
   - Đế ESP32 có jack nguồn tròn. Rút cả jack này lẫn USB mới ngắt hết điện của ESP32 và PCA9685.
@@ -86,11 +86,58 @@ IR 1 báo vật đầu vào bằng `SENSOR:BLOCK` và `SENSOR:CLEAR`. Trong **B�
 
 ## Thử camera, đọc mã và định vị
 
-Sau khi nạp firmware, ESP32 chờ lệnh bật băng chuyền. Cắm camera trước khi khởi động máy chủ thử nghiệm từ thư mục gốc. Trên Windows, dùng `backend\.venv\Scripts\python.exe test_server\server.py` nếu môi trường Python nằm trong `backend\.venv`. Trên macOS, dùng `backend/.venv/bin/python test_server/server.py`. Mở `http://localhost:8099` và chọn nguồn cho Camera 1. Trên Windows, kiểm tra ảnh Camera 1 sau khi thay cổng USB hoặc đổi thứ tự cắm, vì OpenCV nhận camera theo chỉ số. Chụp lại nền và hiệu chuẩn nếu thiết bị hoặc góc nhìn đã đổi.
+Sau khi nạp firmware, ESP32 chờ lệnh bật băng chuyền. Cắm camera trước khi khởi động máy chủ thử nghiệm từ thư mục gốc. Trên Windows, dùng `backend\.venv\Scripts\python.exe test_server\server.py` nếu môi trường Python nằm trong `backend\.venv`. Trên macOS, dùng `backend/.venv/bin/python test_server/server.py`. Mở [Thiết lập](http://localhost:8099/console) và chọn nguồn cho Camera 1. Trên Windows, kiểm tra ảnh Camera 1 sau khi thay cổng USB hoặc đổi thứ tự cắm, vì OpenCV nhận camera theo chỉ số. Chụp lại nền và hiệu chuẩn nếu thiết bị hoặc góc nhìn đã đổi.
 
 1. Trong **Camera và đọc mã**, đưa QR hoặc mã vạch vào khung rồi đối chiếu mã vận đơn và vùng phân loại.
 2. Dừng băng chuyền và đưa cánh tay ra khỏi ảnh. Trong **Định vị vật trên ảnh**, bấm **Chụp nền trống**. Đặt một vật vào khung rồi bấm **Thử định vị** để xem khung bao và tâm theo pixel. Khung nét đứt báo vật chạm mép vùng quan sát.
 3. Để xem tọa độ theo mm, đánh dấu bốn góc của hình chữ nhật đã đo trên cùng mặt phẳng với tâm vật. Chọn theo thứ tự gốc, +X, góc đối diện, +Y. Nhập kích thước hai cạnh, lưu hiệu chuẩn rồi thử lại. Với mẫu trụ nắp trắng, có thể bật **Lấy tâm mặt nắp sáng**.
+
+## Vận hành liên tục
+
+Mở [trang chính](http://localhost:8099/) và chọn camera. Camera tự đọc mã khi có ảnh, kể cả lúc tắt Auto. Nếu tem chưa rõ, hệ thống thử lại trên ảnh mới. Trên camera USB đã hiệu chuẩn của mô hình, macOS gửi đồng thời ảnh 1440 × 1080 để đọc tem và ảnh 640 × 480 để định vị.
+
+**Bật Auto** điều khiển thiết bị thật. Để trống vùng quét của tay và kiểm tra đường tới điểm thả trước khi bật. ESP32 đặt tốc độ băng ở mức 75%. Nếu IR 1 đang bị chắn lúc bật, băng giữ nguyên trạng thái dừng. Khi phát hiện vật, ESP32 tự ngắt động cơ, gửi `SORT:HELD_IR` rồi máy chủ kiểm tra vị trí trên hai ảnh mới. Nhật ký ghi thời gian từ lúc nhận xác nhận dừng đến khi giải mã được. Tem mờ thuộc bộ vận đơn mẫu được căn theo mẫu in và lọc ảnh trước khi ZXing kiểm tra lại dữ liệu. Nếu chưa đọc được, hệ thống thử ảnh mới rồi dừng khi hết thời gian.
+
+- Khi đủ cấu hình gắp và các khay trong [Thiết lập](http://localhost:8099/console#sampleTest), Auto dùng đường gắp thả theo vùng. Tay phải ở đúng tư thế trung chuyển đã lưu.
+- Với các mẫu gắp và nâng trụ tím của bộ **Mặc định**, Auto dùng chung điểm thả S0–S5 `[5, 21, 0, 150, 90, 90]`. Tay nâng vật, xoay đế khi đã nâng, hạ tới điểm thả, mở kẹp tới 63°, nâng lên rồi về HOME. Chuỗi có 13 bước. Auto kiểm tra mốc camera và nội suy riêng góc gắp và góc nâng theo tâm vật. Khi các mẫu nằm trên một đường, Auto dùng từng đoạn nối với sai số tối đa 8 px. Khi đủ mẫu 2D, Auto nội suy trong lưới tam giác màu xanh. Nếu tâm nằm ngoài lưới nhưng cách một mẫu gắp và nâng đã thử tối đa 8 px, Auto dùng đúng góc của mẫu đó để bù sai lệch nhỏ giữa các ảnh.
+
+Băng chạy tiếp sau khi ESP32 hoàn tất và IR đã thông. Nếu IR còn bị chắn, hệ thống báo `IR_NOT_CLEAR` và giữ băng dừng. Bộ đếm mã và số chu trình tách riêng. Số chu trình cho biết ESP32 đã chạy hết lệnh, không xác nhận vật đã nằm trong kẹp.
+
+Auto chạy trên máy chủ và tiếp tục khi tải lại trang. **Dừng Auto** dừng thiết bị và giữ phần đọc mã. **Dừng khẩn cấp** gửi lệnh STOP tới ESP32.
+
+## Tự căn ảnh trên trang dạy điểm
+
+Mở [Dạy điểm và nội suy 6 góc](http://localhost:8099/teach). Bộ **Mặc định** trên máy đã hiệu chuẩn lưu ảnh gốc, UID camera và các điểm đã dạy trong `test_server/teach.sqlite3`. Sao lưu cơ sở dữ liệu này trước khi chuyển máy. Với một bộ trống mới, chọn camera băng chuyền 640 × 480, giữ khung như hướng dẫn, dừng băng và chọn **Lưu khung gốc cho bộ mới** trước khi dạy điểm. Các mốc tự nhiên được bố trí cho mô hình hiện tại. Kiểm tra năm ô cam bao quanh các chi tiết cố định, có độ tương phản tốt.
+
+- Khi chưa có mã, OpenCV đối chiếu năm mốc tự nhiên và hiệu chỉnh dịch chuyển, xoay, tỷ lệ đồng đều. Mỗi ảnh được so trực tiếp với ảnh gốc để tránh tích lũy sai số. Vị trí mốc được nội suy dưới một pixel bằng đỉnh parabol quanh cực đại tương quan. Auto căn ảnh trước khi tìm tâm, lấy trung bình hai tâm ổn định trong hệ tọa độ chuẩn và đổi đường bao về ảnh camera để đọc QR. Khi rung hoặc bị che mốc sau lúc IR dừng băng, hệ thống tự đo lại trong tối đa 5 giây. Phải có hai ảnh mới đạt yêu cầu liên tiếp. Trong lúc nâng, ảnh chưa căn được không tính vào bằng chứng học.
+- Để dùng ArUco, [in một bộ mã 0–3](../test_server/aruco.pdf) ở tỷ lệ 100%, giữ nguyên viền trắng. Đặt mã trên giá cố định cùng mặt phẳng, bao quanh vùng làm việc theo chiều kim đồng hồ từ góc trên trái. Tránh vùng quét của tay và năm ô cam. Xem **Hướng dẫn đặt mã ArUco** trên trang để bật lớp gợi ý. Chỉ gắn một bộ. Không để cả tờ giấy trong khung.
+- Giữ băng dừng và để trang ở chế độ trực tiếp. Trang tự ghi nhận các góc mã sau ba ảnh mới ổn định khi cả năm mốc tự nhiên còn xác minh được. Từ đó hệ thống ưu tiên homography từ 16 góc của bốn mã. Các lần mở lại dùng dữ liệu đã lưu. Nếu mất mã, hệ thống kiểm tra mốc tự nhiên cùng các mã còn thấy. Khi các nguồn mâu thuẫn hoặc không đủ tin cậy, trang chặn lưu mẫu và dự đoán.
+- Trang căn ảnh trước khi nhận diện vật, chọn tọa độ và lưu mẫu. Sai số mốc đo bằng pixel trên ảnh, không phải sai số đầu kẹp. Nếu thay đổi chiều cao vật, vị trí đế tay hoặc độ nghiêng camera nhiều, kiểm tra lại bằng vật mẫu. Hiệu chỉnh ảnh phẳng không loại bỏ thị sai của vật cao. Tự căn ảnh áp dụng cho `/teach` và Auto với các mẫu gắp và nâng trụ tím. Luồng phân loại theo khay ở Bước 5 dùng bộ dữ liệu riêng.
+
+## Train tay và lưu điểm từ Auto
+
+Mở [Train tay](http://localhost:8099/train-tay) để xem ảnh, vùng đã dạy, góc gắp và nâng, các bước xác nhận và nhật ký. Bấm vào ảnh chỉ xem thử, sau đó chọn **Theo tâm vật** để theo dõi camera. **Bật Auto** chạy liên tục trên máy thật, dùng tâm vật đo sau khi dừng IR. Auto trên trang vận hành cũng dùng cùng cơ chế học cho bộ trụ tím **Mặc định**. Các cấu hình khay khác dùng dữ liệu riêng.
+
+Nếu vật nằm ngoài lưới và xa các mốc đã thử, Auto ước tính góc gắp và chuyển động nâng ngay tại tâm vật bằng hồi quy affine hai chiều. Vùng ước tính có viền tím trên trang Train tay. Đây là ngoại suy, có thể kém chính xác hơn nội suy trong tam giác. Cần ít nhất 6 mẫu dạy tay phân bố theo hai chiều với sai số khớp mô hình tối đa 2° trên các mẫu. Tâm phải nằm trong khoảng X và Y đã đo với dung sai 8 px, hệ số leverage tối đa 1,6. Góc gắp, góc nâng và chênh lệch từng khớp phải trong giới hạn đã quan sát. Auto không dịch băng để căn vật. Mẫu tự học được bổ sung vào lưới nhưng không dùng để nới giới hạn của mô hình ngoại suy.
+
+Mỗi lần Auto chuẩn bị gửi lệnh gắp trụ tím, máy chủ ghi một lượt vào bảng `pick_attempts` trong `teach.sqlite3`. Lịch sử lưu cả lần lặp, tâm vật, góc gắp và nâng, thời gian, vùng QR, phương pháp, bằng chứng và kết quả. Xem 40 lượt mỗi trang trong **Lịch sử gắp**. Lượt đang chạy khi máy chủ ngắt được đánh dấu đã gián đoạn ở lần khởi động sau. Chỉ những lượt đã gửi hoặc chuẩn bị gửi lệnh gắp mới có tọa độ trong nhật ký này.
+
+Máy chủ xác minh gắp qua các góc ESP32 báo, ảnh trụ được nâng, băng trống, IR thông, lệnh mở kẹp, HOME và `SORT:DONE`. Chỉ mẫu mới đã xác minh được thêm vào lưới. Camera không quan sát được điểm rơi cuối cùng. Gắp hụt được tính điểm âm khi sau lệnh mở kẹp camera vẫn xác nhận trụ ở vị trí cũ qua nhiều khung hình. Riêng lỗi IR còn chắn được ghi là chu trình thất bại nhưng không tự quy lỗi cho góc gắp. Lượt bị dừng hoặc thiếu bằng chứng không ảnh hưởng đến dự đoán.
+
+Trong bán kính 8 px, kết quả gần tâm hơn có trọng số cao hơn. Nếu cặp góc dự kiến có điểm thất bại ít nhất bằng điểm thành công và đã từng hụt, Auto có thể ưu tiên một mẫu đã gắp thành công gần đó có tỷ lệ tốt hơn. Mỗi khớp gắp và nâng chỉ được lệch tối đa 2° so với dự đoán. Với góc nội suy hoặc ước tính chưa thử, nếu một mẫu trong 4 px có ít nhất hai lần thành công trong 4 px và chưa ghi nhận gắp hụt trong 8 px, hệ thống có thể ưu tiên mẫu đó khi từng khớp lệch tối đa 1°. Nếu chưa có phương án tốt hơn, giữ kết quả nội suy hoặc ước tính ban đầu.
+
+## Đặt nhanh cả sáu góc tay
+
+Mở [Dạy điểm](http://localhost:8099/teach) hoặc [Bước 4 trong bảng điều khiển](http://localhost:8099/console#armTeaching). Mục **Đặt góc đích S0–S5** điền tư thế đầu tiên ESP32 báo về và giữ nguyên các ô khi bạn chỉnh. Bấm **Lấy góc hiện tại** để đọc lại cả sáu góc. Có thể dán một dãy sáu số nguyên 0–180 vào bất kỳ ô nào, cách nhau bằng dấu phẩy hoặc khoảng trắng. **Lưu tư thế** lưu theo tên trong trình duyệt này và dùng chung cho hai trang.
+
+Ở trang Dạy điểm có thể chọn góc gắp, góc nâng của mẫu hoặc kết quả nội suy. Nếu đang xem ảnh chụp, chọn bộ góc rồi bấm **Trực tiếp**. Kiểm tra đường đi, dừng băng và tắt Auto trước khi bấm **Di chuyển mượt**. Tay đi thẳng tới tư thế đích theo góc khớp, không tự tránh chướng ngại hoặc tự nâng qua điểm trung chuyển. ESP32 phối hợp S0–S3 theo các đoạn tối đa 14° mỗi khớp, sau đó xoay S4 và chỉnh S5. Mỗi bước chờ xác nhận trước khi đi tiếp. **Dừng khẩn cấp** ngắt chuyển động.
+
+## Dạy vùng gắp trụ tím cho Auto
+
+1. Tại [Dạy điểm](http://localhost:8099/teach), chọn bộ **Mặc định** và camera đã căn. Khi băng dừng, đặt một trụ tím cùng kích thước tại vị trí cần dạy. Để kẹp ngoài ảnh, bấm **Dạy Auto · Ghi tâm trụ**. Kiểm tra dấu cộng ở đúng tâm. Không dịch vật hoặc chạy băng trong khi dạy.
+2. Dùng **Nhích tay thủ công** để căn kẹp, giữ S4 ở 90°. Với bộ trụ tím này, góc mở S5 là 63° và góc giữ là 96°. Sau khi kẹp đúng vật, bấm **Ghi góc gắp**. Nâng vật khỏi băng, giữ nguyên S0, S4 và S5. Kiểm tra vật đã nhấc lên rồi bấm **Ghi góc nâng và lưu**. Nút nhích tay điều khiển máy thật. Các nút ghi chỉ đọc góc và ảnh.
+3. Dạy tối thiểu ba điểm không thẳng hàng. Để phủ cả vùng hình chữ nhật, lấy mẫu tại bốn góc có thể chạm tới và bổ sung mẫu ở giữa. **Chụp để nội suy** cho xem góc gắp và nâng ở điểm bất kỳ trong vùng. Các mẫu chỉ có một tư thế phục vụ xem trước, không tham gia Auto.
+4. Kiểm tra đường di chuyển, nhất là góc đế và độ cao khi quay. Chế độ thử một lượt qua `POST /api/pick/test-cycle` với `{"mode":"taught","dry_run":true}` kiểm tra HOME, tâm qua hai ảnh mới và QR rồi trả 13 bước. Đặt `dry_run` thành `false` sẽ điều khiển tay thật một lần, giữ băng dừng. Trạng thái thử nằm ở `/api/pick/test-status`.
 
 ## Ghi và đối chiếu điểm mẫu
 

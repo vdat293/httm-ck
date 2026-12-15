@@ -18,7 +18,8 @@ from backend.app.ai.decoder import (
     _obb_lock,
     decode_image_codes,
 )
-from test_server.belt_detection import BeltVision, ParcelOBBLocator
+from test_server.detail_qr import detail_codes
+from test_server.belt_detection import BeltVision, ParcelOBBLocator, belt_glare
 from test_server.picking import ZONES, PickSetup, PickVision
 
 
@@ -260,7 +261,7 @@ def _dedupe_codes(codes: list[DecodedParcel]) -> list[DecodedParcel]:
     return unique
 
 
-def _decode_parcel_roi(image: np.ndarray, parcel: dict[str, Any]) -> list[tuple[DecodedParcel, float]]:
+def _decode_parcel_roi(image: np.ndarray, parcel: dict[str, Any], detail=None) -> list[tuple[DecodedParcel, float]]:
     """Decode QR/Barcode strictly inside one parcel's padded ROI and project bboxes back."""
     h, w = image.shape[:2]
     x1, y1, x2, y2 = parcel["bbox"]
@@ -271,9 +272,11 @@ def _decode_parcel_roi(image: np.ndarray, parcel: dict[str, Any]) -> list[tuple[
     if crop.size == 0 or crop.shape[0] < 24 or crop.shape[1] < 24:
         return []
     matches: list[tuple[DecodedParcel, float]] = []
-    for code in _dedupe_codes(decode_image_codes(crop)):
+    high_res = detail_codes(detail, (w,h), (left,top,right,bottom))
+    for code in _dedupe_codes(high_res or decode_image_codes(crop)):
         if code.bbox:
-            code.bbox = [(px + left, py + top) for px, py in code.bbox]
+            if not high_res:
+                code.bbox = [(px + left, py + top) for px, py in code.bbox]
             score = _code_containment_score(code.bbox, parcel)
             if score < 0.35:
                 continue
@@ -498,7 +501,7 @@ class ParcelTracker:
                     rec.bound_at = now
                 if votes_now >= req_confirm:
                     rec.binding_state = "locked"
-            elif rec.decode_attempts >= req_attempts:
+            if rec.binding_state == "scanning" and rec.decode_attempts >= req_attempts:
                 if rec.confirm_count >= 1 and rec.zone_reason.startswith("DECODED_"):
                     # Preserve a clean single read obtained within the attempt budget instead of discarding it.
                     rec.binding_state = "locked"
@@ -610,6 +613,9 @@ def analyze_detach_frame(
     detector: str = "hybrid",
     tracker: ParcelTracker | None = None,
     rescue_crop: bool = True,
+    detail: bytes | None = None,
+    min_confidence: float = 0.,
+    line_scan: bool = False,
     confirm_reads: int | None = None,
     max_attempts: int | None = None,
 ) -> dict[str, Any]:
@@ -624,8 +630,11 @@ def analyze_detach_frame(
         pick_setup=pick_setup,
         detector=detector,
     )
+    parcels = [p for p in parcels if p.get("confidence", 1.) >= min_confidence]
+    if line_scan:
+        parcels = [p for p in parcels if not belt_glare(image, p["bbox"])]
     # Lightweight box-only QR/barcode detection so live QR overlay stays active even after locking!
-    live_boxes = _detect_live_code_boxes(image)
+    live_boxes = [] if line_scan else _detect_live_code_boxes(image)
     per_parcel_live_boxes, unmatched_live_boxes = _assign_live_code_boxes(live_boxes, parcels)
     t1 = time.perf_counter()
 
@@ -643,7 +652,7 @@ def analyze_detach_frame(
         for idx, (parcel, rec, needs_decode) in enumerate(matched):
             if needs_decode:
                 decoded_count += 1
-                roi_codes = _decode_parcel_roi(image, parcel)
+                roi_codes = _decode_parcel_roi(image, parcel, detail) if detail else _decode_parcel_roi(image, parcel)
                 resolved = _resolve_parcel_binding(parcel, roi_codes)
                 tracker.commit_decode(
                     rec,

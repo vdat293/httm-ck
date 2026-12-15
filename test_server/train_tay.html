@@ -1,0 +1,687 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Train tay · Phân loại bưu kiện</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0a1019;
+        --panel: #111d2b;
+        --line: #283b50;
+        --dim: #a4b8cf;
+        --green: #54e5be;
+        --gold: #ffcd76;
+        --blue: #8acaff;
+        font:
+          15px/1.5 system-ui,
+          sans-serif;
+        color: #eef5ff;
+        background: var(--bg);
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body,
+      h1,
+      h2,
+      p,
+      ul {
+        margin: 0;
+      }
+      a {
+        color: var(--blue);
+        text-decoration: none;
+      }
+      a:hover {
+        text-decoration: underline;
+      }
+      main,
+      .wrap {
+        max-width: 1360px;
+        margin: auto;
+        padding: 0 24px;
+      }
+      header {
+        position: sticky;
+        top: 0;
+        z-index: 4;
+        background: #0d1724;
+        border-bottom: 1px solid var(--line);
+      }
+      .row,
+      .wrap,
+      .bar,
+      .tools {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+      .wrap,
+      .bar {
+        justify-content: space-between;
+      }
+      .wrap {
+        padding-block: 12px;
+      }
+      .tools {
+        gap: 8px;
+      }
+      button,
+      select {
+        cursor: pointer;
+        border: 1px solid #405876;
+        background: #1b2c40;
+        color: inherit;
+        font: inherit;
+        font-weight: 620;
+        border-radius: 9px;
+        padding: 9px 14px;
+      }
+      button:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+      button:enabled:hover,
+      select:hover {
+        filter: brightness(1.14);
+      }
+      :focus-visible {
+        outline: 3px solid var(--blue);
+      }
+      #toggle {
+        color: #062a22;
+        background: var(--green);
+        border-color: transparent;
+      }
+      #toggle.running {
+        background: var(--gold);
+      }
+      #stop {
+        background: #a32641;
+        border-color: #e0647c;
+      }
+      h1 {
+        font-size: 26px;
+        letter-spacing: -0.7px;
+      }
+      h2 {
+        font-size: 17px;
+      }
+      small,
+      .dim {
+        color: var(--dim);
+        font-size: 14px;
+      }
+      .intro {
+        padding: 22px 0 14px;
+      }
+      .intro p {
+        margin-top: 3px;
+      }
+      .ok {
+        color: var(--green);
+      }
+      .warn {
+        color: var(--gold);
+      }
+      .mono,
+      td,
+      b {
+        font-variant-numeric: tabular-nums;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: minmax(0, 1.55fr) minmax(390px, 1fr);
+        gap: 16px;
+        align-items: start;
+      }
+      section {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 14px;
+        min-width: 0;
+        overflow: hidden;
+      }
+      .stack {
+        display: grid;
+        gap: 16px;
+        min-width: 0;
+      }
+      .pad {
+        padding: 16px 18px;
+      }
+      .bar.pad {
+        border-bottom: 1px solid var(--line);
+      }
+      #stage {
+        position: relative;
+        overflow: hidden;
+        aspect-ratio: 4/3;
+        background: #060b12;
+        max-height: 62vh;
+        margin: auto;
+      }
+      #stage img,
+      canvas {
+        position: absolute;
+        width: 100%;
+        height: 100%;
+        inset: 0;
+        transform-origin: 0 0;
+      }
+      canvas {
+        cursor: crosshair;
+      }
+      #offline {
+        position: absolute;
+        inset: 45% 0 auto;
+        text-align: center;
+        background: #060b12dc;
+        padding: 12px;
+      }
+      #notice,
+      #feedback:not(:empty) {
+        padding: 10px 14px;
+        margin-bottom: 14px;
+        border-radius: 9px;
+        background: #162639;
+        border: 1px solid #2d435d;
+      }
+      #notice.warn,
+      #feedback:not(:empty) {
+        background: #342a1a;
+        border-color: #705430;
+        color: var(--gold);
+      }
+      .stats {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 8px;
+        text-align: center;
+      }
+      .stats b {
+        display: block;
+        font-size: 26px;
+      }
+      .stats div + div {
+        border-left: 1px solid var(--line);
+      }
+      table {
+        border-collapse: collapse;
+        width: 100%;
+        text-align: right;
+        white-space: nowrap;
+        font-size: 14px;
+      }
+      td,
+      th {
+        padding: 9px 7px;
+        border-bottom: 1px solid var(--line);
+      }
+      tr:last-child td {
+        border-bottom: 0;
+      }
+      th {
+        color: var(--dim);
+        font-weight: 500;
+      }
+      td:first-child,
+      th:first-child {
+        text-align: left;
+      }
+      .scroll {
+        overflow: auto;
+        max-height: 360px;
+      }
+      #checks {
+        list-style: none;
+        padding: 0;
+        display: grid;
+        gap: 10px;
+        margin-top: 14px;
+      }
+      #checks li {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        color: var(--dim);
+      }
+      #checks li::before {
+        content: "";
+        width: 9px;
+        height: 9px;
+        border-radius: 50%;
+        background: #50617a;
+      }
+      #checks li.ok {
+        color: var(--green);
+      }
+      #checks li.ok::before {
+        background: var(--green);
+      }
+      #decision {
+        margin-top: 12px;
+        font-size: 14px;
+      }
+      #point {
+        font-weight: 650;
+        color: var(--gold);
+      }
+      #reset {
+        font-size: 13px;
+        padding: 5px 10px;
+      }
+      #history {
+        list-style: none;
+        padding: 0;
+        max-height: 520px;
+        overflow: auto;
+      }
+      #history li {
+        padding: 12px 16px;
+        border-bottom: 1px solid var(--line);
+        display: grid;
+        grid-template-columns: 92px minmax(0, 1fr);
+        gap: 12px;
+        align-items: start;
+      }
+      #history li.no-photo {
+        grid-template-columns: minmax(0, 1fr);
+      }
+      .thumb {
+        width: 92px;
+        height: 69px;
+        object-fit: cover;
+        border-radius: 8px;
+        border: 1px solid var(--line);
+        background: #060b12;
+        cursor: pointer;
+        display: block;
+      }
+      .thumb:hover {
+        border-color: var(--blue);
+      }
+      .attempt-head {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+        margin-bottom: 4px;
+      }
+      .badge {
+        font-size: 12px;
+        font-weight: 650;
+        padding: 2px 8px;
+        border-radius: 999px;
+        border: 1px solid var(--line);
+        background: #162639;
+        color: var(--dim);
+      }
+      .badge.good {
+        color: #062a22;
+        background: var(--green);
+        border-color: transparent;
+      }
+      .badge.tune {
+        color: #2b1d04;
+        background: var(--gold);
+        border-color: transparent;
+      }
+      .badge.bad {
+        color: #fff;
+        background: #a32641;
+        border-color: transparent;
+      }
+      .review-actions {
+        display: flex;
+        gap: 6px;
+        flex-wrap: wrap;
+        margin-top: 8px;
+      }
+      .review-actions button,
+      .btn-sm {
+        font-size: 12.5px;
+        padding: 5px 9px;
+        border-radius: 7px;
+      }
+      .review-actions button.active-good {
+        background: #144d3e;
+        border-color: var(--green);
+        color: var(--green);
+      }
+      .review-actions button.active-tune {
+        background: #4b3915;
+        border-color: var(--gold);
+        color: var(--gold);
+      }
+      .review-actions button.active-bad {
+        background: #511a29;
+        border-color: #ff909e;
+        color: #ff909e;
+      }
+      #history time {
+        color: var(--dim);
+        font:
+          13px ui-monospace,
+          monospace;
+      }
+      #history .miss { color: #ff909e; }
+      #history details { flex: 1; font-size: 14px; }
+      #history summary { cursor: pointer; }
+      #history p { margin: 6px 0 0; line-height: 1.5; white-space: pre-line; font-size: 13.5px; }
+      #history b {
+        white-space: nowrap;
+        font-size: 14px;
+      }
+      dialog#reviewDialog {
+        background: var(--panel);
+        color: #eef5ff;
+        border: 1px solid #405876;
+        border-radius: 14px;
+        padding: 0;
+        width: min(680px, calc(100vw - 24px));
+        max-height: calc(100vh - 32px);
+      }
+      dialog#reviewDialog::backdrop {
+        background: #04080ecc;
+      }
+      .dlg-body {
+        padding: 16px 18px;
+        display: grid;
+        gap: 12px;
+        max-height: calc(100vh - 96px);
+        overflow: auto;
+      }
+      .dlg-photo {
+        width: 100%;
+        aspect-ratio: 4/3;
+        object-fit: contain;
+        background: #060b12;
+        border-radius: 10px;
+        border: 1px solid var(--line);
+      }
+      .delta-grid {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 8px;
+      }
+      .delta-grid label {
+        display: grid;
+        gap: 4px;
+        font-size: 13px;
+        color: var(--dim);
+      }
+      .delta-grid select,
+      #reviewNote {
+        width: 100%;
+        padding: 7px 9px;
+        border-radius: 8px;
+        border: 1px solid #405876;
+        background: #142233;
+        color: #eef5ff;
+        font: inherit;
+      }
+      .report-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        flex-wrap: wrap;
+        margin-top: 10px;
+        padding-top: 10px;
+        border-top: 1px solid var(--line);
+      }
+      .bottom {
+        margin: 16px 0 30px;
+        grid-template-columns: minmax(0, 1.35fr) minmax(360px, 1fr);
+      }
+      #points td {
+        padding: 11px 8px;
+      }
+      #points tr.active {
+        background: #17403f;
+      }
+      #method {
+        margin-top: 8px;
+      }
+      #checks + small {
+        display: block;
+        margin-top: 14px;
+      }
+      @media (max-width: 950px) {
+        .grid,
+        .bottom {
+          grid-template-columns: 1fr;
+        }
+        #stage {
+          max-height: none;
+        }
+        .wrap,
+        main {
+          padding-inline: 12px;
+        }
+        .wrap {
+          gap: 8px;
+        }
+        .tools {
+          width: 100%;
+        }
+        .tools button {
+          flex: auto;
+        }
+        .pad {
+          padding: 13px;
+        }
+        .row {
+          gap: 8px;
+        }
+        h1 {
+          font-size: 23px;
+        }
+        td,
+        th {
+          padding: 8px 4px;
+          font-size: 13px;
+        }
+        #history li {
+          grid-template-columns: 76px minmax(0, 1fr);
+          gap: 10px;
+        }
+        .thumb {
+          width: 76px;
+          height: 57px;
+        }
+        .delta-grid {
+          grid-template-columns: repeat(2, 1fr);
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="wrap">
+        <nav class="row">
+          <a href="/">← Vận hành</a><a href="/teach">Dạy điểm</a
+          ><span id="uart" class="dim">Đang kết nối</span>
+        </nav>
+        <div class="tools">
+          <button id="toggle" disabled>Bật Auto</button><button id="stop">■ Dừng khẩn cấp</button>
+        </div>
+      </div>
+    </header>
+    <main>
+      <div class="bar intro">
+        <div>
+          <h1>Train tay</h1>
+          <p class="dim">Trụ tím · Bộ Mặc định · Điểm thả chung</p>
+        </div>
+        <label class="row"
+          ><select id="camera" aria-label="Camera gắp">
+            <option value="0">Camera 1</option>
+            <option value="1">Camera 2</option></select
+          ><span id="belt" class="dim"></span
+        ></label>
+      </div>
+      <div id="feedback" role="alert"></div>
+      <div id="notice" role="status">Đang kiểm tra vùng gắp…</div>
+      <div id="reviewBar" class="bar pad" style="background:#10242c;border:2px solid var(--green);border-radius:12px;margin-bottom:14px" hidden>
+        <span id="reviewBarText">Xong 1 lần gắp thành công · Đánh giá để tiếp tục chạy Auto</span>
+        <div class="row">
+          <button id="barGood" type="button" style="background:var(--green);color:#062a22;border-color:transparent">✓ Tốt &amp; Chạy tiếp</button>
+          <button id="barTune" type="button" style="background:var(--gold);color:#2b1d04;border-color:transparent">↻ Chưa tốt (±1–2°) &amp; Chạy tiếp</button>
+        </div>
+      </div>
+      <div class="grid">
+        <section>
+          <div class="bar pad">
+            <h2>Vùng gắp</h2>
+            <div class="row">
+              <span id="point" class="mono">Chờ tâm vật</span><button id="reset" hidden>Theo tâm vật</button>
+            </div>
+          </div>
+          <div id="stage">
+            <img id="image" alt="Băng chuyền" /><canvas
+              width="640"
+              height="480"
+              id="map"
+              aria-label="Nhấp vào vùng đã dạy để xem góc"
+            ></canvas>
+            <div id="offline">Đang chờ ảnh…</div>
+          </div>
+          <div class="pad">
+            <div class="row">
+              <span class="ok">△ Nội suy</span><span style="color: #cbb1ff">┄ Vùng ước tính</span><span style="color: var(--blue)">● Đã dạy</span
+              ><span class="warn">◆ Auto học</span>
+            </div>
+            <p class="dim" id="alignment"></p>
+            <p class="dim" id="guide">Bấm vào ảnh để xem góc. Điểm xem thử không điều khiển tay.</p>
+            <a id="outside" hidden href="/teach">Dạy thêm mẫu tại vị trí ngoài vùng →</a>
+          </div>
+        </section>
+        <div class="stack">
+          <section class="pad stats">
+            <div><b id="total">—</b><small>Điểm gắp</small></div>
+            <div><b id="learned" class="ok">—</b><small>Auto đã học</small></div>
+            <div><b id="cells">—</b><small>Tam giác</small></div>
+          </section>
+          <section class="pad">
+            <div class="bar">
+              <h2 id="title">Góc dự kiến</h2>
+              <span class="dim">Đơn vị °</span>
+            </div>
+            <div class="scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Góc</th>
+                    <th>S0</th>
+                    <th>S1</th>
+                    <th>S2</th>
+                    <th>S3</th>
+                    <th>S4</th>
+                    <th>S5</th>
+                  </tr>
+                </thead>
+                <tbody id="angles"></tbody>
+              </table>
+            </div>
+            <p class="dim" id="method">Chờ dữ liệu nội suy.</p>
+          </section>
+          <section class="pad">
+            <div class="bar">
+              <h2>Kiểm tra lần gắp</h2>
+              <span class="ok" id="phase"></span>
+            </div>
+            <ul id="checks">
+              <li data-key="grip">ESP32 xác nhận góc gắp</li>
+              <li data-key="lift">Camera thấy trụ được nâng</li>
+              <li data-key="clear">Băng trống và IR thông</li>
+              <li data-key="release">ESP32 xác nhận góc mở tại điểm thả</li>
+              <li data-key="home">Tay về HOME</li>
+            </ul>
+            <p id="decision" class="dim">Chỉ lưu bộ góc mới khi đủ các xác nhận và ESP32 báo hoàn tất.</p>
+            <small>Auto chạy liên tục và điều khiển máy thật. Mọi lượt đều có nhật ký. Lượt bị dừng không dùng để học.</small>
+          </section>
+        </div>
+      </div>
+      <div class="grid bottom">
+        <section>
+          <div class="bar pad">
+            <h2>Điểm đã lưu</h2>
+            <a href="/teach">Quản lý mẫu →</a>
+          </div>
+          <div class="scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Ảnh</th>
+                  <th>Tâm (px)</th>
+                  <th>Gắp S0–S5</th>
+                  <th>Nâng S0–S5</th>
+                  <th>Nguồn</th>
+                </tr>
+              </thead>
+              <tbody id="points"></tbody>
+            </table>
+          </div>
+        </section>
+        <section>
+          <div class="bar pad">
+            <h2>Lịch sử gắp &amp; Đánh giá</h2>
+            <small id="session"></small>
+          </div>
+          <div class="pad">
+            <small id="counts">Đang đọc lịch sử…</small>
+            <div id="reviewCounts" class="dim" style="font-size:13px;margin-top:4px"></div>
+            <p class="dim" style="margin-top:6px">Mỗi lượt lưu điểm, góc gắp/nâng, ảnh xác nhận và kết quả. Đánh giá <b>Chưa đủ tốt</b> để lần gắp sau tự tinh chỉnh 1–2° ở các góc nội suy.</p>
+            <div class="report-bar">
+              <div class="row"><button id="latest" class="btn-sm" hidden>Mới nhất</button><button id="older" class="btn-sm" hidden>Cũ hơn</button></div>
+              <button id="exportReport" class="btn-sm">Lưu &amp; xuất gói báo cáo (.json)</button>
+            </div>
+            <small id="reportStatus" class="dim" style="display:block;margin-top:6px"></small>
+          </div>
+          <ul id="history"></ul>
+        </section>
+      </div>
+    </main>
+    <dialog id="reviewDialog">
+      <div class="bar pad">
+        <h2 id="dlgTitle">Đánh giá lần gắp</h2>
+        <button id="dlgClose" class="btn-sm" type="button">Đóng</button>
+      </div>
+      <div class="dlg-body">
+        <div id="dlgPhotoWrap" hidden>
+          <div class="row" id="dlgPhotoTabs" style="margin-bottom:8px"></div>
+          <img id="dlgPhoto" class="dlg-photo" alt="Ảnh xác nhận lần gắp" />
+        </div>
+        <p id="dlgMeta" class="mono dim" style="white-space:pre-line;font-size:13.5px"></p>
+        <div class="row" id="dlgRatings">
+          <button type="button" data-rating="good" class="btn-sm">✓ Đạt chuẩn</button>
+          <button type="button" data-rating="needs_tune" class="btn-sm">↻ Chưa đủ tốt (±1–2°)</button>
+          <button type="button" data-rating="bad" class="btn-sm">✕ Không đạt</button>
+          <button type="button" data-rating="" class="btn-sm">Xóa đánh giá</button>
+        </div>
+        <div id="dlgDeltaBox">
+          <small class="dim" style="display:block;margin-bottom:6px">Hướng tinh chỉnh góc cho lần sau (để tất cả 0° nếu muốn hệ thống tự dò ±1–2°):</small>
+          <div class="delta-grid">
+            <label>S0 (Đế)<select id="d0"><option value="-2">-2°</option><option value="-1">-1°</option><option value="0" selected>0°</option><option value="1">+1°</option><option value="2">+2°</option></select></label>
+            <label>S1 (Vai)<select id="d1"><option value="-2">-2°</option><option value="-1">-1°</option><option value="0" selected>0°</option><option value="1">+1°</option><option value="2">+2°</option></select></label>
+            <label>S2 (Khuỷu)<select id="d2"><option value="-2">-2°</option><option value="-1">-1°</option><option value="0" selected>0°</option><option value="1">+1°</option><option value="2">+2°</option></select></label>
+            <label>S3 (Cổ tay)<select id="d3"><option value="-2">-2°</option><option value="-1">-1°</option><option value="0" selected>0°</option><option value="1">+1°</option><option value="2">+2°</option></select></label>
+          </div>
+        </div>
+        <label style="display:grid;gap:4px;font-size:13px;color:var(--dim)">Ghi chú thực tế
+          <input id="reviewNote" type="text" maxlength="240" placeholder="Ví dụ: hơi lệch phải, chạm mép nắp, kẹp đẹp..." />
+        </label>
+        <div class="bar">
+          <small id="dlgPreview" class="ok"></small>
+          <button id="dlgSave" type="button">Lưu đánh giá</button>
+        </div>
+      </div>
+    </dialog>
+    <script src="/train-tay.js"></script>
+  </body>
+</html>
