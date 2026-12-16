@@ -5,13 +5,14 @@ import json
 import math
 import sqlite3
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import cv2
 import numpy as np
 
 from test_server.pick_samples import SampleMap
+from test_server.view_alignment import same_camera_model
 
 
 @dataclass(frozen=True)
@@ -27,6 +28,9 @@ class Frame:
     trial: dict | None = None
     source_jpeg: bytes | None = None
     trial_center: tuple[int, int] | None = None
+    trial_edge: str | None = None
+    trial_open: dict | None = None
+    grip_jpeg: bytes | None = None
 
     def metadata(self):
         return dict(camera_uid=self.uid, frame_size=self.size, group=self.group,
@@ -79,8 +83,13 @@ class TeachStore:
             db.execute("INSERT INTO view_refs VALUES (?,?,?,?,?,?)",
                        (group, camera, 640, 480, json.dumps(RAIL_MARKS), jpeg))
 
+    def calibration_uid(self, uid, group):
+        ref = self.reference(group)
+        return ref["camera"] if ref and same_camera_model(uid, ref["camera"]) else uid
+
     def save(self, key: str, frame: Frame, x: int, y: int):
         frame.validate(x, y)
+        frame = replace(frame, uid=self.calibration_uid(frame.uid, frame.group))
         if frame.pose is None:
             raise ValueError("Chụp ảnh kèm góc tay trước khi lưu mẫu.")
         scope = (frame.uid, *frame.size, frame.group)
@@ -107,6 +116,7 @@ class TeachStore:
             return [r[0] for r in db.execute("SELECT DISTINCT group_name FROM samples ORDER BY group_name")]
 
     def mapping(self, uid: str, size: tuple[int, int], group: str):
+        uid = self.calibration_uid(uid, group)
         with self.connection() as db:
             rows = db.execute("""SELECT id,x,y,metadata FROM samples
                 WHERE camera=? AND width=? AND height=? AND group_name=? ORDER BY rowid""",
@@ -197,6 +207,56 @@ def preview_point(mapping, center):
     return mapping.predict(center)
 
 
+# Guides in the registered view, measured from the two operator images.
+# These are visual placement hints, never substitutes for a measured pose.
+EDGE_GUIDES = {"top": (370, 86), "bottom": (373, 241)}
+# Placement hint only. A measured grip still applies within MAX_OFFSET (8 px).
+EDGE_RADIUS = 22
+# IR can stop a top-edge parcel near (350, 99), 24 px from the guide.
+# This affects manual placement only, never Auto's MAX_OFFSET.
+EDGE_RADII = {"top": 26, "bottom": EDGE_RADIUS}
+
+
+def edge_center(target, image):
+    """Locate the top-edge cylinder by its full lower rim, not the cropped QR."""
+    if (image.shape[:2] != (480, 640) or len(target.get("objects", [])) != 1
+            or target.get("status") not in ("located", "partial")):
+        return None
+    obj = target if target["status"] == "located" else target["objects"][0]
+    if (obj.get("confidence", 0) < .80 or obj.get("parcel_class") != "parcel_ok"
+            or "bbox" not in obj or obj["bbox"][1] > 30):
+        return None
+    mask = cv2.inRange(cv2.cvtColor(image, cv2.COLOR_BGR2HSV), (105,55,40), (148,255,255))
+    # In the registered view the blue roller above the green belt can
+    # merge with the purple cap. Only the lower body defines the rim.
+    mask[:65] = 0
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5,5), np.uint8))
+    components = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+    bodies = [c for c in components if cv2.contourArea(c) >= 5500]
+    if len(bodies) != 1:
+        return None
+    x, y, width, height = cv2.boundingRect(bodies[0])
+    rim = y + height
+    if (not 140 <= width <= 175 or height < 105 or x < 6 or x+width >= 634
+            or abs(obj["center_px"][0] - x - width/2) > MAX_OFFSET
+            or abs(rim-obj["bbox"][3]) > 16 or not 164 <= rim <= 207):
+        return None
+    # Before-pick photos at the upper end put the bottom 98–100 px below
+    # the center. For less clipped detections retain the normal OBB center.
+    if rim - obj["center_px"][1] >= 92 and target["status"] == "located":
+        return None
+    return [float(obj["center_px"][0]), float(rim-99)]
+
+
+def normalize_cylinder(target, image):
+    center = edge_center(target, image)
+    if center is None:
+        return target
+    obj = target["objects"][0]
+    return {**target, **obj, "status": "located", "center_px": center,
+            "rim_verified": True, "parcel": np.int32(obj["obb"]).reshape(-1,1,2)}
+
+
 def validate_cylinder(target, image):
     if target.get("status") != "located" or len(target.get("objects", [])) != 1:
         return {"message": "Cần đúng một vật trọn vẹn trong ảnh."}
@@ -207,7 +267,8 @@ def validate_cylinder(target, image):
     cv2.fillConvexPoly(mask, np.int32(target["obb"]), 255)
     purple = cv2.inRange(cv2.cvtColor(image, cv2.COLOR_BGR2HSV), (105, 45, 35), (148, 255, 255))
     area = cv2.countNonZero(mask)
-    if not 28000 <= area <= 46000 or cv2.countNonZero(purple & mask) < area * .18:
+    min_area = 22000 if target.get("rim_verified") else 28000
+    if not min_area <= area <= 46000 or cv2.countNonZero(purple & mask) < area * .18:
         return {"message": "Màu hoặc kích thước khác mẫu trụ tím."}
     return {}
 

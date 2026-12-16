@@ -134,7 +134,8 @@ class SampleMap:
             if abs(cv2.contourArea(triangle)) >= 40:
                 self.triangles.append(tuple(ids))
 
-    def predict(self, center: list[float]) -> dict:
+    def contributors(self, center):
+        """Return the measured vertices and barycentric weights inside the mesh."""
         if not self.triangles:
             raise ValueError("Cần ít nhất ba điểm mẫu cách nhau và không nằm trên một đường thẳng.")
         for triangle in self.triangles:
@@ -145,20 +146,23 @@ class SampleMap:
             if min(weights) < -1e-6:
                 continue
             points = [self.points[index] for index in triangle]
-            active = [(point, weight) for point, weight in zip(points, weights) if weight > 1e-6]
-
-            def interpolate(key):
-                if any(point[key] is None for point, _ in active):
-                    return None
-                return [round(sum(point[key][joint] * weight for point, weight in active)) for joint in range(6)]
-
-            return {
-                "pose": interpolate("pose"),
-                "above_pose": interpolate("above_pose"),
-                "samples": [point["id"] for point, _ in active],
-                "method": "delaunay",
-            }
+            return [(point, weight) for point, weight in zip(points, weights) if weight > 1e-6]
         raise ValueError("Tâm vật nằm ngoài vùng các điểm đã dạy. Đặt thêm mẫu ở vị trí này.")
+
+    def predict(self, center: list[float]) -> dict:
+        active = self.contributors(center)
+
+        def interpolate(key):
+            if any(point[key] is None for point, _ in active):
+                return None
+            return [round(sum(point[key][joint] * weight for point, weight in active)) for joint in range(6)]
+
+        return {
+            "pose": interpolate("pose"),
+            "above_pose": interpolate("above_pose"),
+            "samples": [point["id"] for point, _ in active],
+            "method": "delaunay",
+        }
 
     def predict_with_fallback(self, center: list[float], *, max_snap_px: float = 32.0) -> dict:
         """Predict via Delaunay triangulation, or snap to a close taught point when <3 samples."""

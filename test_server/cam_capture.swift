@@ -17,6 +17,7 @@ if args.count >= 2 && args[1] == "--list" {
         mediaType: .video,
         position: .unspecified
     )
+    RunLoop.current.run(until: Date().addingTimeInterval(0.35))
     var list: [[String: Any]] = []
     for d in session.devices {
         list.append([
@@ -24,6 +25,7 @@ if args.count >= 2 && args[1] == "--list" {
             "name": d.localizedName,
             "model": d.modelID,
             "is_usb": d.modelID.contains("UVC") || d.deviceType == .external,
+            "is_continuity": d.deviceType == .continuityCamera,
             "connected": d.isConnected,
         ])
     }

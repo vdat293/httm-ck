@@ -51,3 +51,6 @@ output/esp32_flash_backup_*/
 output/teaching_backup_*/
 test_server/teach.sqlite3*
 test_server/report_profile.json
+
+# Local source and training snapshots
+/src_archive/

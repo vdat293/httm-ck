@@ -11,6 +11,7 @@ from collections.abc import Callable
 import cv2
 
 from test_server.auto_learning import AutoTrial
+from test_server.visual_gate import SETTLE, VisualCheck
 from test_server.belt_detection import BeltVision
 from test_server.detail_qr import detail_codes
 from test_server.taught_line import AUTO_BELT_SPEED_PCT, TaughtLine
@@ -21,6 +22,7 @@ from test_server.picking import PickVision, decode_jpeg, stable_target
 logger = logging.getLogger(__name__)
 SETTLE_SECONDS = 0.65
 LOCATE_TIMEOUT_SECONDS = 5
+QR_RETRY_MESSAGE = "Chưa đọc được QR sau khi dừng. Đang thử lại."
 PICK_TIMEOUT_SECONDS = 55  # Ten steps at up to 2.7 s of interpolation + 2 s pause each.
 CAMERA_MAX_AGE = 0.8
 TRIAL_TIMEOUT_SECONDS = 10
@@ -70,6 +72,7 @@ class PickController:
         self.watcher: asyncio.Task | None = None
         self.camera_trial = False
         self.use_ir = False
+        self.guided = False
         self.review_pause = False
         self.auto_retry_miss = False
         self.consecutive_misses = 0
@@ -88,19 +91,22 @@ class PickController:
     def status(self) -> dict:
         return {
             "state": self.state, "message": self.message, "target": self.target,
-            "active": self.active, "pending_review": self.pending_review,
+            "active": self.active, "pending_review": self.pending_review, "guided": self.guided,
             "consecutive_misses": self.consecutive_misses,
         }
 
     def start(self, vision: PickVision | SamplePickVision | TaughtLine, *, use_ir=False,
-              review_pause=False, auto_retry_miss=False) -> None:
+              review_pause=False, auto_retry_miss=False, guided=False) -> None:
         if self.active:
             raise ValueError("Chế độ tự động đang chạy.")
+        if guided and (not isinstance(vision, TaughtLine) or not vision.store or not review_pause):
+            raise ValueError("Kiểm tra trước kẹp cần bộ mẫu và chế độ chờ đánh giá.")
+        self.guided = guided
         self.completed = self.learned = self.consecutive_misses = 0
         self.vision = vision
         self.use_ir = use_ir or isinstance(vision, TaughtLine)
         self.review_pause = bool(review_pause and isinstance(vision, TaughtLine) and vision.store is not None)
-        self.auto_retry_miss = bool(auto_retry_miss and isinstance(vision, TaughtLine))
+        self.auto_retry_miss = bool(auto_retry_miss and not guided and isinstance(vision, TaughtLine))
         self.pending_review = None
         self._pending_trial = None
         self._expect_pause_stop = False
@@ -181,8 +187,9 @@ class PickController:
             at=trial.stamp,
             finished_at=time.time(),
             photo_stage=photo_stage,
-            has_photo=bool(photos),
+            has_photo="confirm" in photos,
             photos=sorted(photos.keys()),
+            visual_checks=trial.visual.trace if trial.visual else [],
         )
         try:
             current = asyncio.current_task()
@@ -225,7 +232,7 @@ class PickController:
                     pose, lift = trial.prediction["pose"], trial.prediction["above_pose"]
                     jpeg = vision.history.photo(trial.key, "before") or vision.history.photo(trial.key, "confirm")
                     promoted = store.promote_pose(
-                        trial.key, vision.setup.camera_uid, size, ref["group_name"],
+                        trial.key, ref["camera"], size, ref["group_name"],
                         trial.center[0], trial.center[1], pose, lift, jpeg,
                         open_angle=TaughtLine.WAYPOINT[5], note=note,
                     )
@@ -275,7 +282,9 @@ class PickController:
         elif not linked:
             outcome, text = "unverified", "Mất kết nối hoặc camera đã đổi."
         elif trial.missed():
-            outcome, text, feedback = "failed", "Camera vẫn thấy trụ tại chỗ sau lần gắp.", -1
+            outcome, feedback = "failed", -1
+            text = ("Kẹp đẩy lệch trụ, vật vẫn còn trên băng." if trial.evidence.displaced >= 3
+                    else "Camera vẫn thấy trụ tại chỗ sau lần gắp.")
         elif ir_blocked:
             outcome, text, feedback = "failed", cancelled or "IR vẫn bị chắn sau khi thả.", -1
         else:
@@ -297,35 +306,80 @@ class PickController:
                 trial.vision.refresh_history()
             elif feedback:
                 vision = trial.vision
-                vision.scores = vision.history.scores(vision.setup.camera_uid, vision.ref["group_name"])
+                vision.scores = vision.history.scores(vision.ref["camera"], vision.ref["group_name"])
         except Exception:
             logger.exception("Could not persist Auto result")
             text += " Lỗi ghi nhật ký hoặc cập nhật mẫu."
         self._record_result(saved, text, trial.center, outcome)
         return outcome, trial
 
+    async def _check_open(self, trial, jpeg, stamp):
+        gate = trial.visual
+        if time.monotonic() >= gate.deadline:
+            raise ValueError(gate.problem + " Đã dừng, chưa đóng kẹp.")
+        if not gate.pose_at or stamp <= gate.opened + SETTLE or stamp <= trial.last_frame:
+            return
+        trial.last_frame = stamp
+        if not 0 <= time.time() - stamp <= .15:
+            gate.frames.clear()
+            return
+        try:
+            measured = await asyncio.to_thread(gate.measure, trial, jpeg)
+            if self.learning is not trial or self.state != "picking" or gate.phase != "checking":
+                return
+            decision = gate.evaluate(trial, measured, stamp)
+        except ValueError as exc:
+            gate.problem = str(exc)
+            gate.frames.clear()
+            return
+        trial.preclose = (stamp, jpeg)
+        if not decision:
+            return
+        if (not self.connected() or self.camera_uid() != trial.vision.setup.camera_uid
+                or not 0 <= time.time() - stamp <= .2 or not 0 <= time.time() - gate.pose_at <= .25
+                or time.monotonic() >= gate.deadline or trial.ir_clear):
+            raise ValueError("Không còn đủ tín hiệu để xác nhận đóng kẹp.")
+        action, reason = decision
+        command = f"SORT:DECIDE:{gate.token}:{gate.round}:{action}"
+        if not self.send(command):
+            raise ValueError("Mất liên lạc trước khi đóng kẹp.")
+        gate.commit(trial, action)
+        self.message = reason
+        if self.report:
+            self.report(reason)
+
     async def _watch_learning(self, trial):
         try:
-            await asyncio.to_thread(trial.prepare)
+            if not trial.visual:
+                await asyncio.to_thread(trial.prepare)
+            next_pose = 0.
             while self.learning is trial and self.state == "picking":
                 jpeg, stamp = self.frame()[:2]
                 if (not self.connected() or self.camera_uid() != trial.vision.setup.camera_uid
                         or not jpeg or not 0 <= time.time()-stamp <= CAMERA_MAX_AGE
                         or stamp-trial.last_frame > CAMERA_MAX_AGE):
                     raise ValueError("Mất tín hiệu trong lúc kiểm tra.")
-                if trial.confirmed < 3 and not self.send("SORT:POSE"):
-                    raise ValueError("Không đọc được góc ESP32.")
-                if stamp > trial.last_frame:
+                if trial.confirmed < 3 and time.monotonic() >= next_pose:
+                    if not self.send("SORT:POSE"):
+                        raise ValueError("Không đọc được góc ESP32.")
+                    next_pose = time.monotonic() + (.025 if not trial.confirmed and not trial.visual else .075)
+                if trial.visual and trial.visual.phase == "checking":
+                    await self._check_open(trial, jpeg, stamp)
+                elif stamp > trial.last_frame:
                     if trial.confirmed:
                         await asyncio.to_thread(trial.observe, jpeg, stamp, trial.confirmed)
                     else:
                         trial.last_frame = stamp
-                await asyncio.sleep(.075 if trial.confirmed < 3 else .16)
+                # Near the top of the frame the rising cylinder is visible
+                # only briefly. Sample more frames without flooding UART.
+                await asyncio.sleep(.012 if not trial.confirmed else .018 if trial.confirmed < 3 else .075)
         except ValueError as exc:
             trial.failure = str(exc)
         except Exception:
             trial.failure = "Không xác minh được lần gắp."
             logger.exception("Automatic pick verification failed")
+        if trial.visual and trial.failure and self.learning is trial:
+            self.stop(trial.failure)
 
     def start_camera_trial(self, vision: BeltVision, found: dict) -> None:
         if self.active or not self.connected():
@@ -354,6 +408,7 @@ class PickController:
             self._record_result(False, fault or "Đã dừng trước khi gắp.")
         self.vision = None
         self.use_ir = False
+        self.guided = False
         self.review_pause = False
         self.auto_retry_miss = False
         self.consecutive_misses = 0
@@ -405,6 +460,16 @@ class PickController:
         if not self.active:
             return
         if self.learning is not None:
+            if self.learning.visual:
+                try:
+                    self.learning.visual.report(self.learning, line)
+                except ValueError as exc:
+                    self.stop(str(exc))
+                    return
+                if line.startswith("SORT:OPEN:"):
+                    self.message = "Kẹp đang mở. Đo hai chốt và thân trụ trên ba ảnh mới."
+            elif line.startswith("SORT:POSE:") and self.camera_uid() == self.learning.vision.setup.camera_uid:
+                self.learning.capture_preclose(line, self.frame)
             self.learning.serial(line)
         if self.camera_trial:
             if self.state == "trial_stopping" and line.startswith("BELT_STATUS:") and ",state=STOPPED" in line:
@@ -440,6 +505,10 @@ class PickController:
             return
         if line.startswith("ERROR:"):
             reasons = {
+                "ERROR:VISION_TIMEOUT": "ESP32 đã dừng vì quá hạn chờ kiểm tra kẹp.",
+                "ERROR:VISION_SEQUENCE": "Chuỗi hạ kẹp không hợp lệ. Đã dừng.",
+                "ERROR:VISION_DECISION": "ESP32 từ chối lệnh kiểm tra kẹp. Kiểm tra IR và lượt gắp.",
+                "ERROR:VISION_REJECTED": "Độ lệch ngoài giới hạn. Đã rút tay về HOME, chưa đóng kẹp.",
                 "ERROR:IR_NOT_CLEAR": "IR vẫn bị chắn sau khi thả. Đã dừng băng.",
                 "ERROR:UNKNOWN_CMD:SORT:IR": "ESP32 chưa hỗ trợ dừng theo IR.",
                 "ERROR:BELT_STALL": "Băng chuyền báo tốc độ gần 0 khi đang cấp lực. Kiểm tra băng chuyền và encoder.",
@@ -481,6 +550,9 @@ class PickController:
                 if self.review_pause and isinstance(self.vision, TaughtLine):
                     self._pause_for_review(trial)
                     return
+            elif self.guided:
+                self.stop("Chưa xác nhận nâng trụ. Đã giữ băng dừng để kiểm tra.")
+                return
             elif self.auto_retry_miss:
                 self.consecutive_misses += 1
                 if self.consecutive_misses >= MAX_CONSECUTIVE_MISSES:
@@ -489,9 +561,8 @@ class PickController:
                     )
                     return
                 if self.report:
-                    self.report(
-                        f"Lần gắp chưa thành công ({self.consecutive_misses}/{MAX_CONSECUTIVE_MISSES}) · Đã cập nhật bộ não, tiếp tục chờ vị trí mới."
-                    )
+                    reason = "Chưa xác minh được lần gắp" if outcome == "unverified" else "Gắp chưa thành công"
+                    self.report(f"{reason} ({self.consecutive_misses}/{MAX_CONSECUTIVE_MISSES}). Chờ vị trí mới.")
             if self.use_ir:
                 self.state, self.message = "waiting", "Đã chạy hết chu trình. Chờ IR phát hiện kiện tiếp theo."
                 self.deadline = 0
@@ -572,6 +643,10 @@ class PickController:
                 last_frame_time = frame_time
                 image = await asyncio.to_thread(decode_jpeg, jpeg)
                 found = await asyncio.to_thread(vision.locate, image)
+                if isinstance(vision, TaughtLine) and vision.ambiguous_reflection(found):
+                    previous = None
+                    problem = self.message = "Đang kiểm tra lại vùng phản sáng hoặc vật thứ hai."
+                    continue
                 if isinstance(vision, TaughtLine) and found["status"] == "scene_changed":
                     # Let vibrations settle without disarming Auto or resuming the belt.
                     previous = None
@@ -582,13 +657,13 @@ class PickController:
                     self.stop(found.get("message") or VISION_ERRORS.get(found["status"], "Không xác nhận được vật."))
                     return
                 if found["status"] != "located":
-                    problem = VISION_ERRORS[found["status"]]
+                    problem = found.get("message") or VISION_ERRORS[found["status"]]
                     previous = None
                     continue
                 if previous is not None and stable_target(previous, found, vision.setup.frame_size[0]):
                     zone = await asyncio.to_thread(read_zone, vision, image, found.pop("parcel"), detail[0] if detail else None)
                     if zone == "ERROR" and self.use_ir:
-                        problem = self.message = "Chưa đọc được QR sau khi dừng. Đang thử lại."
+                        problem = self.message = QR_RETRY_MESSAGE
                         previous = found
                         continue
                     if time.time() - frame_time > (.5 if self.use_ir else 1.5):
@@ -611,8 +686,24 @@ class PickController:
                     except ValueError as exc:
                         self.stop(str(exc))
                         return
+                    command = f"SORT:PICK:{sequence}"
                     if isinstance(vision, TaughtLine) and vision.store is not None:
                         trial = AutoTrial(vision, found, jpeg, frame_time, zone)
+                        if self.guided:
+                            try:
+                                await asyncio.to_thread(trial.prepare)
+                                trial.visual = await asyncio.to_thread(VisualCheck, trial)
+                            except ValueError as exc:
+                                self.stop(str(exc))
+                                return
+                            if self.vision is not vision or self.state != "locating":
+                                return
+                            if (not self.connected() or self.camera_uid() != vision.setup.camera_uid
+                                    or not 0 <= time.time() - frame_time < .5):
+                                previous = None
+                                problem = "Cần ảnh định vị mới trước khi hạ kẹp."
+                                continue
+                            command = f"SORT:GUIDE:{trial.visual.token}:{sequence}"
                         try:
                             vision.history.record(trial, "pending", "Đang thực hiện chu trình.")
                         except Exception:
@@ -620,7 +711,7 @@ class PickController:
                             self.stop("Không ghi được nhật ký. Chưa gửi lệnh gắp.")
                             return
                         self.learning = trial
-                    if self.send(f"SORT:PICK:{sequence}"):
+                    if self.send(command):
                         self.target = {**found, "zone": zone}
                         self.state, self.message = "picking", f"Đang chạy chuỗi gắp thả vào khay {zone}."
                         if isinstance(vision,TaughtLine):
@@ -633,7 +724,7 @@ class PickController:
                     return
                 previous = found
                 problem = "Vị trí gắp chưa ổn định giữa hai khung hình."
-            self.stop("Chưa đọc được QR. Đã dừng Auto." if "QR" in problem else problem)
+            self.stop("Chưa đọc được QR. Đã dừng Auto." if problem == QR_RETRY_MESSAGE else problem)
         except Exception:
             self.stop("Lỗi xử lý định vị. Xem log máy chủ.")
             logger.exception("Automatic picking failed")

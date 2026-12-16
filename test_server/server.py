@@ -32,6 +32,7 @@ from pydantic import BaseModel
 BASE_DIR = Path(__file__).resolve().parent
 CAM_HELPER = BASE_DIR / "cam_capture"
 CAM_FRAME_TTL = 5.0
+WAIT_FOR_IPHONE = os.environ.get("HTTM_SIDE_CAMERA") == "iphone"
 
 # Include the repository root when this file is run directly.
 if not __package__:
@@ -43,6 +44,8 @@ from test_server.arm_kinematics import ArmGeometry, ArmSetup, GripRequest, JogRe
 from test_server.batch_scan import BatchScan
 from test_server.taught_line import AUTO_BELT_SPEED_PCT, TaughtLine
 from test_server.pick_history import PickHistory
+from test_server.grasp_observation import measure_open_grip, stationary_cylinder
+from test_server.visual_gate import check_object_position, manual_references
 from test_server.belt_detection import (
     BeltVision,
     ParcelOBBLocator,
@@ -54,8 +57,8 @@ from test_server.detach import ParcelTracker, analyze_detach_frame
 from test_server.detach_train import DEFAULT_CAPTURE_DIR, RealCaptureStore
 from test_server.pick_controller import PickController, read_zone
 from test_server.pick_samples import ROUTE_NAMES, SampleDraft, SampleMap, SamplePickVision, SampleStore
-from test_server.teach import RAIL_MARKS, Frame, TeachStore, match_trial, preview_point, validate_cylinder
-from test_server.view_alignment import check_view, project, rectify
+from test_server.teach import EDGE_GUIDES, EDGE_RADIUS, EDGE_RADII, RAIL_MARKS, Frame, TeachStore, match_trial, preview_point, validate_cylinder, normalize_cylinder
+from test_server.view_alignment import check_view, lift_view, project, rectify, same_camera_model
 from test_server.picking import (
     ZONES,
     PickSetup,
@@ -109,7 +112,9 @@ def list_cameras() -> list[dict[str, Any]]:
             camera_helper_command("--list"), stderr=subprocess.DEVNULL, timeout=15,
         )
         cams_list = json.loads(raw.decode("utf-8"))
-        cams_list.sort(key=lambda c: (0 if c.get("is_usb") else 1, c.get("uid", "")))
+        cams_list.sort(
+            key=lambda c: (0 if c.get("is_usb") else 1 if c.get("is_continuity") else 2, c.get("uid", ""))
+        )
         return cams_list
     except Exception:
         return []
@@ -346,6 +351,7 @@ class SerialManager:
                     "status": "ready", "level": fields["level"], "active": fields["active"] == "1",
                     "gpio": fields.get("gpio"), "role": fields.get("role"), "at": now,
                     "ir_sort": fields.get("ir_sort") == "1",
+                    "visual_gate": fields.get("visual_gate") == "1",
                 }
         elif line.startswith("BELT_STATUS:"):
             for kv in line.split(":", 1)[1].split(","):
@@ -662,20 +668,30 @@ def handle_hardware_line(line: str):
         serial_mgr.belt_state = "UNKNOWN"
         serial_mgr.protocol = None
         serial_mgr.arm_capability = "waiting"
+        serial_mgr.sensor_input = {"status": "waiting"}
         serial_mgr.servo_pose_reported = False
         serial_mgr.send("STOP")
     elif line == "PROTO:2":
         serial_mgr.send("LINK:PING", log=False)
     if pick_controller.active:
+        completed = pick_controller.completed
+        if pick_controller.guided and line == "SORT:DONE":
+            serial_mgr.belt_state = "STOPPED"
         pick_controller.on_serial(line)
-        if line == "SORT:DONE" and pick_controller.state == "waiting":
+        if line == "SORT:DONE" and pick_controller.completed > completed:
             zone = (pick_controller.target or {}).get("zone", "ERROR")
             serial_mgr._push_log("AUTO", f"Đã hoàn tất chu trình #{pick_controller.completed} · {zone}")
 
 
-async def poll_serial_status():
+async def poll_serial_status(wait_for_port=""):
     while True:
+        # A restart with the USB hub absent may wait for the exact previous
+        # controller. Never resume Auto or retry after a manual disconnect.
+        if wait_for_port and not serial_mgr.connected and serial_mgr.port == wait_for_port:
+            if wait_for_port in detect_serial_ports() and not pick_controller.active and not serial_mgr.arm_busy:
+                serial_mgr.connect(wait_for_port)
         if serial_mgr.connected:
+            wait_for_port = ""
             if serial_mgr.initial_stop_pending:
                 serial_mgr.send("STOP", log=False)
                 serial_mgr.send("BELT:STATUS", log=False)
@@ -698,7 +714,62 @@ async def poll_serial_status():
 def startup_cameras(cameras: list[dict[str, Any]], points: list[dict]) -> list[dict[str, Any]]:
     """Chọn hai camera lúc khởi động, đặt camera của điểm mẫu lưu gần nhất vào ô Camera 1."""
     taught = points[-1]["camera_uid"] if points else None
-    return sorted(cameras, key=lambda camera: camera["uid"] != taught)[:2]
+    if WAIT_FOR_IPHONE:
+        # Reserve slot 1 for the side view. Never substitute a built-in camera.
+        cameras = [c for c in cameras if c.get("connected", True) and c.get("is_usb")
+                   and not c.get("is_continuity")]
+    limit = 1 if WAIT_FOR_IPHONE else 2
+    return sorted(cameras, key=lambda c: (c["uid"] != taught, not same_camera_model(c["uid"], taught)))[:limit]
+
+
+def attach_side_camera(devices):
+    if (not WAIT_FOR_IPHONE or dual_cam.uids[1] or pick_controller.active
+            or serial_mgr.arm_busy or pick_test_state["running"]
+            or serial_mgr.belt_state != "STOPPED" or serial_mgr.belt_rpm != 0):
+        return
+    phones = [c for c in devices if c.get("is_continuity") and c.get("connected", True)
+              and c["uid"] != dual_cam.uids[0]]
+    if len(phones) == 1:
+        phone = phones[0]
+        dual_cam.labels[1] = f"{phone['name']} ({phone['model']})"
+        dual_cam.start(uid1=phone["uid"])
+
+
+def replacement_camera(uid, cameras, other_uid):
+    matches = [c for c in cameras if c.get("connected", True) and c.get("is_usb")
+               and c["uid"] != other_uid and same_camera_model(c["uid"], uid)]
+    return next((c for c in matches if c["uid"] == uid), matches[0] if len(matches) == 1 else None)
+
+
+async def reconnect_webcam():
+    """Refresh a lost USB input only while idle. Never restart an Auto cycle."""
+    global available_cameras
+    while True:
+        await asyncio.sleep(4)
+        if pick_controller.active or serial_mgr.arm_busy or pick_test_state["running"]:
+            continue
+        selected = tuple(dual_cam.uids)
+        if WAIT_FOR_IPHONE and not selected[1]:
+            devices = await asyncio.to_thread(list_cameras)
+            if devices and selected == tuple(dual_cam.uids):
+                available_cameras = devices
+                attach_side_camera(devices)
+                if dual_cam.uids[1]:
+                    continue
+        for slot, uid in enumerate(selected):
+            if not uid.startswith("0x") or dual_cam.latest_frame(slot)[0] is not None:
+                continue
+            devices = await asyncio.to_thread(list_cameras)
+            if not devices:
+                continue
+            available_cameras = devices
+            cam = replacement_camera(uid, devices, selected[1-slot])
+            if (not cam or selected != tuple(dual_cam.uids) or dual_cam.latest_frame(slot)[0] is not None
+                    or pick_controller.active or serial_mgr.arm_busy or pick_test_state["running"]):
+                continue
+            dual_cam.labels[slot] = f"{cam['name']} ({cam['model']})"
+            dual_cam.start(**{f"uid{slot}": cam["uid"]})
+            break
 
 
 @asynccontextmanager
@@ -707,10 +778,15 @@ async def lifespan(app: FastAPI):
     PickHistory(TeachStore(TEACH_DB)).recover()
     serial_mgr.set_loop(asyncio.get_running_loop())
     serial_mgr.on_line = handle_hardware_line
-    if serial_mgr.connect()[0]:
+    pinned = os.environ.get("HTTM_ESP32_PORT", "")
+    if pinned and pinned not in detect_serial_ports():
+        serial_mgr.port = pinned
+    elif serial_mgr.connect(pinned or None)[0]:
         serial_mgr.send("STOP")
     available_cameras = await asyncio.to_thread(list_cameras)
-    chosen = startup_cameras(available_cameras, SampleStore(PICK_SAMPLE_DB).points())
+    ref = TeachStore(TEACH_DB).reference("Mặc định")
+    chosen = startup_cameras(available_cameras, [{"camera_uid": ref["camera"]}] if ref
+                             else SampleStore(PICK_SAMPLE_DB).points())
     uids = [chosen[i]["uid"] if i < len(chosen) else "" for i in range(2)]
     for slot in range(2):
         dual_cam.labels[slot] = (
@@ -718,7 +794,12 @@ async def lifespan(app: FastAPI):
         )
     # Bật cả 2 camera khi có đủ thiết bị; nếu USB bị nghẽn, đổi sang chế độ luân phiên trên web.
     dual_cam.start(uid0=uids[0], uid1=uids[1], parallel=True)
-    telemetry = asyncio.create_task(poll_serial_status())
+    if not uids[0] and ref and WAIT_FOR_IPHONE and ref["camera"].startswith("0x"):
+        # Keep the calibrated USB camera selected so reconnect_webcam can
+        # restore its stream on a cold start without opening the laptop camera.
+        dual_cam.uids[0] = ref["camera"]
+    telemetry = asyncio.create_task(poll_serial_status(pinned if not serial_mgr.connected else ""))
+    reconnect = asyncio.create_task(reconnect_webcam())
     try:
         # Load and initialize the locator before accepting Auto commands.
         locator = ParcelOBBLocator.default()
@@ -731,6 +812,7 @@ async def lifespan(app: FastAPI):
     finally:
         batch_scan.stop()
         telemetry.cancel()
+        reconnect.cancel()
         serial_mgr.disconnect()
         dual_cam.stop()
 
@@ -845,12 +927,24 @@ def line_pick_config(slot: int):
         view = check_view(vision.ref, uid, image)
         if view["state"] != "ok":
             raise HTTPException(409, view["message"])
+        vision.description = f"{vision.description} {view['message']}"
         if not ParcelOBBLocator.default().available:
             raise HTTPException(409, "Thiếu mô hình nhận diện vật.")
         # An already covered beam holds the belt at startup. Report misalignment
         # here as well as checking it again after the ESP32 acknowledges the hold.
         if serial_mgr.sensor_input.get("active"):
             found = vision.locate(image)
+            if vision.ambiguous_reflection(found):
+                # The belt is held. Retry on fresh frames, never discard a box
+                # from an ambiguous frame or use it to plan a grasp.
+                for _ in range(2):
+                    time.sleep(.06)
+                    current_uid, _, image = pick_snapshot(slot)
+                    if current_uid != uid:
+                        raise HTTPException(409, "Camera đã đổi. Kiểm tra lại vùng gắp.")
+                    found = vision.locate(image)
+                    if not vision.ambiguous_reflection(found):
+                        break
             if found["status"] != "located":
                 reason = found.get("message") or "Cần đúng một vật trọn vẹn trong ảnh."
                 raise HTTPException(409, f"IR đang bị chắn. {reason}")
@@ -872,16 +966,32 @@ def require_ir():
         raise HTTPException(409, "Chưa nhận được xác nhận chế độ dừng IR từ ESP32.")
 
 
+def require_visual_gate(vision):
+    if not isinstance(vision, TaughtLine) or vision.store is None:
+        return False
+    if not serial_mgr.sensor_input.get("visual_gate"):
+        raise HTTPException(409, "ESP32 chưa xác nhận hỗ trợ kiểm tra trước khi đóng kẹp.")
+    if not any(manual_references(vision)) and not any(r.get("photo_stage") == "preclose" and r["rating"] == "good"
+               and r["outcome"] == "success" for r in vision.reviews):
+        raise HTTPException(409, "Thiếu ảnh kẹp mở từ lượt gắp tốt đã xác nhận.")
+    return True
+
+
 @app.get("/api/line/readiness")
 def line_readiness(slot: int = 0):
     slot = _validate_slot(slot)
     try:
         require_ir()
         vision = line_pick_config(slot)
+        guided = require_visual_gate(vision)
         transit = vision.setup.poses["transit"]
         if not serial_mgr.servo_pose_reported or serial_mgr.servo_angles != transit:
             raise HTTPException(409, "Đưa tay về đúng tư thế trung chuyển đã lưu.")
-        return {"ready": True, "trainable": isinstance(vision, TaughtLine), "description": getattr(vision, "description", f"Auto · Băng {AUTO_BELT_SPEED_PCT}% · Dừng theo IR · Đọc mã và gắp thả theo vùng.")}
+        description = getattr(vision, "description", f"Auto · Băng {AUTO_BELT_SPEED_PCT}% · Dừng theo IR · Đọc mã và gắp thả theo vùng.")
+        if guided:
+            description += " Kiểm tra 3 ảnh khi kẹp đang mở."
+        return {"ready": True, "visual_gate": guided, "trainable": isinstance(vision, TaughtLine),
+                "description": description}
     except HTTPException as exc:
         return {"ready": False, "message": exc.detail}
 
@@ -896,6 +1006,7 @@ async def line_status():
                 belt=serial_mgr.belt_state, rpm=serial_mgr.belt_rpm,
                 cameras=dual_cam.status_dict(), mode="pick" if pick["active"] else None,
                 pick_state=pick["state"], pending_review=pick["pending_review"],
+                visual_gate=pick.get("guided", False),
                 consecutive_misses=pick["consecutive_misses"],
                 observing=scan.active, scan_slot=scan.slot,
                 slot=auto_pick_slot if pick["active"] else scan.slot,
@@ -931,6 +1042,7 @@ async def line_start(slot: int = 0, mode: Literal["pick", "train"] = "pick"):
         if mode == "train" and not isinstance(vision, TaughtLine):
             raise HTTPException(409, "Auto đang dùng cấu hình khay khác bộ trụ tím.")
         require_ir()
+        guided = require_visual_gate(vision)
         check_arm_session(stop_id)
         if not serial_mgr.status()["uart_live"] or serial_mgr.protocol != 2:
             raise HTTPException(409, "Kiểm tra kết nối ESP32 và giao thức điều khiển.")
@@ -945,7 +1057,7 @@ async def line_start(slot: int = 0, mode: Literal["pick", "train"] = "pick"):
                 vision,
                 use_ir=True,
                 review_pause=isinstance(vision, TaughtLine) and vision.store is not None,
-                auto_retry_miss=isinstance(vision, TaughtLine),
+                auto_retry_miss=isinstance(vision, TaughtLine), guided=guided,
             )
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
@@ -954,6 +1066,7 @@ async def line_start(slot: int = 0, mode: Literal["pick", "train"] = "pick"):
 
 
 class PickReviewRequest(BaseModel):
+    attempt_id: str | None = None
     rating: Literal["good", "needs_tune", "bad"] | None = None
     delta: list[int] | None = None
     note: str = ""
@@ -961,6 +1074,8 @@ class PickReviewRequest(BaseModel):
 
 @app.post("/api/line/review-continue")
 async def line_review_continue(req: PickReviewRequest):
+    if req.attempt_id is not None and req.attempt_id != (pick_controller.pending_review or {}).get("attempt_id"):
+        raise HTTPException(409, "Lượt gắp đã thay đổi. Hãy xem ảnh của lượt hiện tại.")
     if not req.rating:
         raise HTTPException(400, "Chọn đánh giá Tốt (good) hoặc Chưa tốt (needs_tune) để tiếp tục.")
     try:
@@ -984,7 +1099,7 @@ def train_history(slot: int = 0, before: int | None = None):
     uid = dual_cam.uids[_validate_slot(slot)]
     history = PickHistory(TeachStore(TEACH_DB))
     history.initialize()
-    return history.page(uid, "Mặc định", before)
+    return history.page(TeachStore(TEACH_DB).calibration_uid(uid, "Mặc định"), "Mặc định", before)
 
 
 @app.get("/api/train-tay/history/{attempt_id}/image")
@@ -993,6 +1108,24 @@ def train_history_image(attempt_id: str, kind: Literal["confirm", "before", "aft
     if not jpeg:
         raise HTTPException(404, "Không có ảnh cho lượt gắp này.")
     return Response(jpeg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/train-tay/history/{attempt_id}/alignment")
+def train_history_alignment(attempt_id: str):
+    """Read-only image measurement. Never infer a servo correction from one view."""
+    history = PickHistory(TeachStore(TEACH_DB))
+    entry = history.get_attempt(attempt_id)
+    if not entry:
+        raise HTTPException(404, "Không tìm thấy lượt gắp.")
+    if entry.get("photo_stage") != "preclose" or "confirm" not in entry["photos"]:
+        return dict(measured=False, message="Thiếu ảnh trước khi đóng kẹp.")
+    jpeg = history.photo(attempt_id, "confirm")
+    try:
+        return dict(measured=True, **measure_open_grip(decode_jpeg(jpeg) if jpeg else None))
+    except ValueError as exc:
+        return dict(measured=False, message=str(exc))
+    except cv2.error:
+        return dict(measured=False, message="Không đo được vị trí kẹp trên ảnh.")
 
 
 @app.post("/api/train-tay/history/{attempt_id}/review")
@@ -1166,6 +1299,20 @@ def teach_frame(key: str):
     return frame
 
 
+def trial_view(ref, uid, image, draft=None):
+    view = check_view(ref, uid, image)
+    if (view["state"] != "blocked" or not draft or draft.uid != uid
+            or not draft.trial_center or not draft.source_jpeg or image.shape[1::-1] != draft.size):
+        return view
+    # The gripper can hide a belt edge after recording the center.
+    initial = check_view(ref, uid, decode_jpeg(draft.source_jpeg))
+    if initial["state"] == "ok":
+        aligned = lift_view(ref, image, initial)
+        if aligned:
+            return {**aligned, "matrix": aligned["matrix"].tolist(), "message":"Đã khớp 4 mốc khi hạ tay."}
+    return view
+
+
 def require_teach_view(frame):
     ref = TeachStore(TEACH_DB).reference(frame.group)
     if ref is None:
@@ -1174,7 +1321,7 @@ def require_teach_view(frame):
         raise HTTPException(409, "Camera của ảnh đã ngắt.")
     uid, _, current = pick_snapshot(dual_cam.uids.index(frame.uid))
     for image in (decode_jpeg(frame.source_jpeg or frame.jpeg), current):
-        check = check_view(ref, uid, image)
+        check = trial_view(ref, uid, image, frame)
         if check["state"] != "ok":
             raise HTTPException(409, check["message"])
 
@@ -1250,7 +1397,7 @@ def auto_mapping(store, mapping, uid, group):
 
 
 @app.get("/api/teach/check")
-def teach_check(slot: int = 0, group: str = "Mặc định"):
+def teach_check(slot: int = 0, group: str = "Mặc định", trial_id: str | None = None):
     slot = _validate_slot(slot)
     group = teach_group(group)
     store = TeachStore(TEACH_DB)
@@ -1262,7 +1409,8 @@ def teach_check(slot: int = 0, group: str = "Mặc định"):
     image = decode_jpeg(jpeg)
     if image is None:
         raise HTTPException(409, "Không đọc được ảnh.")
-    view = check_view(ref, uid, image)
+    draft = teach_frame(trial_id) if trial_id else None
+    view = trial_view(ref, uid, image, draft)
     result = dict(view=view, timestamp=timestamp, camera_uid=uid)
     if view["state"] != "ok":
         return result
@@ -1270,13 +1418,18 @@ def teach_check(slot: int = 0, group: str = "Mặc định"):
     mapping = store.mapping(uid, image.shape[1::-1], group)
     auto = auto_mapping(store, mapping, uid, group)
     try:
-        target = (auto.detect_aligned(image) if auto else
+        target = (TaughtLine.detect_aligned(image) if group == "Mặc định" else
                   locate_parcel_smart(image, detector="yolo", allow_multiple=False, reject_glare=True))
     except (RuntimeError, OSError, ValueError, cv2.error):
         raise HTTPException(409, "Chưa đọc được vị trí vật.")
     if uid != dual_cam.uids[slot] or time.time()-timestamp > 1.5:
         raise HTTPException(409, "Khung hình đã cũ. Đang thử lại.")
-    obj = match_trial(target, image, mapping.points)
+    # A valid center is useful for teaching even before the first pose exists.
+    # Keep match_trial strict for motion planning.
+    if group == "Mặc định" and not any(p.get("trial") for p in mapping.points):
+        obj = validate_cylinder(target, image) or dict(center_px=target["center_px"], untrained=True)
+    else:
+        obj = match_trial(target, image, mapping.points)
     if auto and "center_px" in obj:
         try:
             obj["prediction"] = auto.check_position(obj)
@@ -1300,11 +1453,16 @@ def teach_map(slot: int = 0, group: str = "Mặc định"):
                         row=[p["center_px"] for p in getattr(auto, "row", [])])
     return dict(camera_uid=uid, frame_size=size, points=mapping.points, auto=coverage,
                 view=check_view(auto.ref, uid, image) if auto else None,
+                edge_guides=EDGE_GUIDES, edge_radius=EDGE_RADIUS, edge_radii=EDGE_RADII,
                 triangles=mapping.triangles, groups=store.groups())
 
 
 @app.post("/api/teach/capture")
 async def teach_capture(slot: int = 0, group: str = "Mặc định", with_pose: bool = True):
+    return await _capture_teach_frame(slot, group, with_pose)
+
+
+async def _capture_teach_frame(slot, group, with_pose, draft=None):
     slot = _validate_slot(slot)
     group = teach_group(group)
     uid = dual_cam.uids[slot]
@@ -1336,7 +1494,7 @@ async def teach_capture(slot: int = 0, group: str = "Mặc định", with_pose: 
     image = decode_jpeg(jpeg)
     if image is None:
         raise HTTPException(409, "Ảnh không đọc được.")
-    view = check_view(TeachStore(TEACH_DB).reference(group), uid, image)
+    view = trial_view(TeachStore(TEACH_DB).reference(group), uid, image, draft)
     if view["state"] == "blocked":
         raise HTTPException(409, view["message"])
     original = jpeg
@@ -1360,45 +1518,73 @@ async def teach_capture(slot: int = 0, group: str = "Mặc định", with_pose: 
 
 
 @app.post("/api/teach/trial/start")
-async def start_teach_trial(slot: int = 0):
+async def start_teach_trial(slot: int = 0, edge: Literal["top", "bottom"] | None = None):
     """Record the unobstructed target before jogging the arm into the image."""
     async with arm_session() as stop_id:
         shot = await teach_capture(slot, "Mặc định", with_pose=False)
         frame = teach_frame(shot["id"])
         if shot["view"]["state"] != "ok" or frame.size != (640, 480):
             raise ValueError("Cần khung chuẩn 640 × 480 cho bộ Mặc định.")
-        image = decode_jpeg(frame.source_jpeg or frame.jpeg)
+        image = rectify(decode_jpeg(frame.source_jpeg or frame.jpeg), shot["view"])
         target = await asyncio.to_thread(ParcelOBBLocator.default().locate, image, conf=.60,
                                          reject_glare=True, allow_multiple=False)
+        target = normalize_cylinder(target, image)
         check_arm_session(stop_id)
         problem = validate_cylinder(target, image)
         if problem:
             raise ValueError(problem["message"])
-        xy = project(np.asarray(shot["view"]["matrix"]), [target["center_px"]])[0]
-        center = tuple(round(float(v)) for v in xy)
+        center = tuple(round(float(v)) for v in target["center_px"])
         frame.validate(*center)
-        teach_frames[shot["id"]] = replace(frame, trial_center=center)
-        return {"id": shot["id"], "center_px": center}
+        if edge:
+            if np.linalg.norm(np.subtract(center, EDGE_GUIDES[edge])) > EDGE_RADII[edge]:
+                raise ValueError("Tâm vật chưa nằm trong vòng hướng dẫn của mép đã chọn.")
+            points = TeachStore(TEACH_DB).mapping(frame.uid, frame.size, frame.group).points
+            if any(max(abs(a-b) for a,b in zip(center, p["center_px"])) < 5 for p in points):
+                raise ValueError("Đã có mẫu sát tâm này. Chọn vị trí khác trong vòng để giữ mẫu cũ.")
+        teach_frames[shot["id"]] = replace(frame, trial_center=center, trial_edge=edge)
+        return {"id": shot["id"], "center_px": center, "edge": edge}
 
 
 @app.post("/api/teach/trial/{key}/{stage}")
-async def record_trial_pose(key: str, stage: Literal["grip", "lift"], slot: int = 0):
+async def record_trial_pose(key: str, stage: Literal["open", "grip", "lift"], slot: int = 0):
     draft = teach_frame(key)
-    if not draft.trial_center or (draft.pose is None) != (stage == "grip"):
+    if not draft.trial_center or (draft.pose is None) != (stage != "lift"):
         raise HTTPException(409, "Cần ghi tâm vật, góc gắp rồi mới ghi góc nâng.")
-    shot = await teach_capture(slot, draft.group)
+    shot = await _capture_teach_frame(slot, draft.group, True, draft)
     current = teach_frames.pop(shot["id"])
     if (current.uid, current.size) != (draft.uid, draft.size) or current.timestamp <= draft.timestamp:
         raise HTTPException(409, "Camera hoặc thời điểm chụp không khớp. Hãy dạy lại.")
     if teach_frames.get(key) is not draft:
         raise HTTPException(409, "Mẫu đang dạy đã thay đổi.")
     require_teach_view(draft)
+    if stage == "open":
+        if current.outputs != "111111" or current.pose[4:] != [90, TaughtLine.WAYPOINT[5]]:
+            raise HTTPException(409, "Hạ tay tới điểm gắp, giữ S4 = 90° và kẹp mở S5 = 63°.")
+        try:
+            measurement = measure_open_grip(decode_jpeg(current.source_jpeg),
+                                            before=decode_jpeg(draft.source_jpeg) if draft.source_jpeg else None)
+            check_object_position(measurement, shot["view"], draft.trial_center)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        reference = dict(pose=current.pose, measurement=measurement, at=current.timestamp)
+        teach_frames[key] = replace(draft, trial_open=reference)
+        return {"pose": current.pose, "message": measurement["message"]}
     if current.outputs != "111111" or current.pose[4:] != [90, 96]:
         raise HTTPException(409, "Cần đủ xung 6 khớp, S4 = 90° và S5 = 96°.")
     if stage == "grip":
-        teach_frames[key] = replace(draft, pose=current.pose, outputs=current.outputs, xyz=current.xyz)
+        if draft.trial_open and current.pose[:5] != draft.trial_open["pose"][:5]:
+            raise HTTPException(409, "Tay đã đổi góc sau ảnh kẹp mở. Mở kẹp và ghi lại ảnh tại điểm gắp.")
+        teach_frames[key] = replace(draft, pose=current.pose, outputs=current.outputs, xyz=current.xyz,
+                                    grip_jpeg=current.source_jpeg)
         return {"pose": current.pose}
+    if draft.grip_jpeg and current.source_jpeg and stationary_cylinder(
+            decode_jpeg(draft.grip_jpeg), decode_jpeg(current.source_jpeg)):
+        raise HTTPException(409, "Tem và đáy trụ vẫn ở vị trí lúc đóng kẹp. Không lưu mẫu nâng.")
     trial = dict(open_angle=TaughtLine.WAYPOINT[5], lift_pose=current.pose, photo_stage="before")
+    if draft.trial_open:
+        trial["open_reference"] = draft.trial_open
+    if draft.trial_edge:
+        trial["edge"] = draft.trial_edge
     sample = replace(draft, trial=trial)
     try:
         TaughtLine.validate_trial(sample.metadata())
@@ -1509,6 +1695,13 @@ async def get_status():
     }
 
 
+@app.post("/api/cam/refresh")
+async def refresh_cameras():
+    global available_cameras
+    available_cameras = await asyncio.to_thread(list_cameras)
+    return {"ok": True, "available_cameras": available_cameras}
+
+
 @app.post("/api/cam/mode")
 async def set_cam_mode(req: CamModeReq):
     require_manual()
@@ -1518,6 +1711,7 @@ async def set_cam_mode(req: CamModeReq):
 
 @app.post("/api/cam/{slot_id}/select")
 async def select_cam(slot_id: int, req: CamSelectReq):
+    global WAIT_FOR_IPHONE
     require_manual()
     if slot_id not in (0, 1):
         return JSONResponse({"ok": False, "error": "Invalid camera slot"}, status_code=404)
@@ -1530,6 +1724,8 @@ async def select_cam(slot_id: int, req: CamSelectReq):
     if slot_id == 0:
         dual_cam.start(uid0=req.uid)
     else:
+        # An explicit selection (including OFF) overrides automatic discovery.
+        WAIT_FOR_IPHONE = False
         dual_cam.start(uid1=req.uid)
     return {"ok": True, "slot": slot_id, "uid": req.uid}
 

@@ -20,6 +20,7 @@
  *                     NO_DETECT, RELEASE_OBJECT, BELT:START|STOP|DIR|SPEED|DUTY|PID|STATUS,
  *                     GETPOS, GETHOME, SETHOME, GETMAP, SETMAP, SETSPEED, SETPAUSE, SENSOR:STATUS
  *   Automatic sorting: SORT:POSE, SORT:ARM:<pose>, SORT:IR:<pose>, SORT:PING, SORT:HOLD, SORT:PICK:<steps>
+ *   Closed loop: SORT:GUIDE:<id>:<steps>, SORT:OPEN:<id>:<pass>, SORT:DECIDE:<id>:<pass>:<op>
  *   Sort replies: SORT:POSE:<pose>, SORT:READY, SORT:DONE
  *   Manual arm: ARM:CAPS, ARM:POSE, ARM:DIAG, ARM:RELEASE, ARM:MOVE:<pose>
  */
@@ -28,6 +29,7 @@
 #include <Wire.h>
 #include <Adafruit_PWMServoDriver.h>
 #include "driver/pcnt.h"
+#include "VisualGate.h"
 
 // ==================== 1. CẤU HÌNH PHẦN CỨNG ====================
 // Mô hình kẹp đen: SDA 8, SCL 9, kênh {0,1,2,3,7,5} (servo 4 đang cắm ở kênh 7).
@@ -196,6 +198,7 @@ uint8_t  currentStepIndex = 0;
 bool     scriptRunning    = false;
 enum MotionKind { MOTION_RUN, MOTION_ARM, MOTION_HOME, MOTION_SERVO };
 MotionKind motionKind = MOTION_RUN;
+VisualGate visualGate;
 bool     sortArmed        = false;
 bool     sortUsesIR       = false;
 const unsigned long SORT_IR_DEBOUNCE_MS = 20;
@@ -673,6 +676,7 @@ void finishTrackedRun(const char *reason) {
 }
 
 void stopSystem() {
+  visualGate.reset();
   scriptRunning = false;
   sortArmed = false;
   sortUsesIR = false;
@@ -686,8 +690,28 @@ void executeNextStep() {
   if (!scriptRunning) return;
   unsigned long now = millis();
 
+  if (visualGate.phase == VisualGate::WAITING) {
+    if (visualGate.expired(now)) {
+      stopSystem();
+      errorMsg("VISION_TIMEOUT");
+    }
+    return;
+  }
+  if (visualGate.hold(currentStepIndex, now)) {
+    sendMsg(String("SORT:OPEN:") + visualGate.id + ":" + String(visualGate.pass));
+    sendPosCurrent("SORT:POSE:");
+    return;
+  }
   if (currentStepIndex == runningStepCount) {
     if (motionKind == MOTION_RUN && now - stepEndMs < motionPause()) return;
+    if (visualGate.phase == VisualGate::RETURNING) {
+      stopSystem();
+      sendPosCurrent();
+      errorMsg("VISION_REJECTED");
+      return;
+    }
+    const bool guided = visualGate.phase == VisualGate::CLOSING;
+    visualGate.reset();
     bool automatic = sortArmed;
     scriptRunning = false;
     sysState = STATE_IDLE;
@@ -707,6 +731,12 @@ void executeNextStep() {
         (sensorStable == SENSOR_ACTIVE_LEVEL || digitalRead(SENSOR_PIN) == SENSOR_ACTIVE_LEVEL)) {
       stopSystem();
       errorMsg("IR_NOT_CLEAR");
+      return;
+    }
+    if (guided) {
+      // A fresh SORT:IR is required after review, even on success.
+      stopSystem();
+      sendMsg("SORT:DONE");
       return;
     }
     startBelt();
@@ -753,6 +783,10 @@ void executeNextStep() {
     }
   }
   if (stepSlice == stepSlices) {
+    if (visualGate.phase == VisualGate::CLOSING &&
+        (currentStepIndex == 3 || currentStepIndex == 4 || currentStepIndex == 8)) {
+      sendPosCurrent("SORT:POSE:");
+    }
     currentStepIndex++;
     stepSlices = 0;
     stepEndMs = now;
@@ -868,7 +902,7 @@ void handleSerialCommand(String cmd) {
     String reply = "SENSOR_LEVEL:gpio=" + String(SENSOR_PIN) +
                    ",level=" + String(level == LOW ? "LOW" : "HIGH") +
                    ",active=" + String(level == SENSOR_ACTIVE_LEVEL ? 1 : 0) +
-                   ",role=infeed,ir_sort=1";
+                   ",role=infeed,ir_sort=1,visual_gate=1";
     if (SENSOR2_PIN >= 0) {
       const int level2 = digitalRead(SENSOR2_PIN);
       reply += ",gpio2=" + String(SENSOR2_PIN) +
@@ -1004,6 +1038,45 @@ void handleSerialCommand(String cmd) {
       return;
     }
     holdForSort(false);
+    return;
+  }
+  if (cmd.startsWith("SORT:GUIDE:")) {
+    const int first = 11;
+    if (!sortArmed || !sortUsesIR || sysState != STATE_DETECTING || scriptRunning ||
+        belt.state != BELT_STOPPED || cmd.indexOf(':', first) != first + 32) {
+      stopSystem();
+      errorMsg("VISION_SEQUENCE");
+      return;
+    }
+    String token = cmd.substring(first, first + 32);
+    // No servo is written until executeNextStep(), after validation.
+    if (!parseRunCommand(cmd.substring(first + 33), true) ||
+        !visualGate.start(token.c_str(), runningSequence, runningStepCount)) {
+      stopSystem();
+      errorMsg("VISION_SEQUENCE");
+    }
+    return;
+  }
+  if (cmd.startsWith("SORT:DECIDE:")) {
+    const int first = 12;
+    String token = cmd.substring(first, first + 32);
+    String op = cmd.substring(first + 35);
+    VisualGate::Decision action = op == "CLOSE" ? VisualGate::CLOSE :
+        op == "PLUS" ? VisualGate::PLUS : op == "MINUS" ? VisualGate::MINUS :
+        op == "BACK" ? VisualGate::BACK : VisualGate::INVALID;
+    bool occupied = sensorStable == SENSOR_ACTIVE_LEVEL && digitalRead(SENSOR_PIN) == SENSOR_ACTIVE_LEVEL;
+    if (!scriptRunning || !sortArmed || !sortUsesIR || currentStepIndex != 3 ||
+        belt.state != BELT_STOPPED || cmd.length() <= first + 35 ||
+        cmd[first + 32] != ':' || cmd[first + 34] != ':' ||
+        !visualGate.decide(token.c_str(), cmd[first + 33] - '0', action, millis(),
+                           occupied, runningSequence)) {
+      stopSystem();
+      errorMsg("VISION_DECISION");
+      return;
+    }
+    if (action != VisualGate::CLOSE) {
+      beginSequence(action == VisualGate::BACK ? 3 : 13, MOTION_RUN);
+    }
     return;
   }
   if (cmd.startsWith("SORT:PICK:")) {

@@ -101,9 +101,19 @@ Mở [trang chính](http://localhost:8099/) và chọn camera. Camera tự đọ
 - Khi đủ cấu hình gắp và các khay trong [Thiết lập](http://localhost:8099/console#sampleTest), Auto dùng đường gắp thả theo vùng. Tay phải ở đúng tư thế trung chuyển đã lưu.
 - Với các mẫu gắp và nâng trụ tím của bộ **Mặc định**, Auto dùng chung điểm thả S0–S5 `[5, 21, 0, 150, 90, 90]`. Tay nâng vật, xoay đế khi đã nâng, hạ tới điểm thả, mở kẹp tới 63°, nâng lên rồi về HOME. Chuỗi có 13 bước. Auto kiểm tra mốc camera và nội suy riêng góc gắp và góc nâng theo tâm vật. Khi các mẫu nằm trên một đường, Auto dùng từng đoạn nối với sai số tối đa 8 px. Khi đủ mẫu 2D, Auto nội suy trong lưới tam giác màu xanh. Nếu tâm nằm ngoài lưới nhưng cách một mẫu gắp và nâng đã thử tối đa 8 px, Auto dùng đúng góc của mẫu đó để bù sai lệch nhỏ giữa các ảnh.
 
-Băng chạy tiếp sau khi ESP32 hoàn tất và IR đã thông. Nếu IR còn bị chắn, hệ thống báo `IR_NOT_CLEAR` và giữ băng dừng. Bộ đếm mã và số chu trình tách riêng. Số chu trình cho biết ESP32 đã chạy hết lệnh, không xác nhận vật đã nằm trong kẹp.
+Với cấu hình khay, băng chạy tiếp sau khi ESP32 hoàn tất và IR đã thông. Với bộ trụ tím, băng giữ nguyên trạng thái dừng để chờ đánh giá. Nếu IR còn bị chắn, hệ thống báo `IR_NOT_CLEAR` và giữ băng dừng. Bộ đếm mã và số chu trình tách riêng. Số chu trình cho biết ESP32 đã chạy hết lệnh, không xác nhận vật đã nằm trong kẹp.
 
 Auto chạy trên máy chủ và tiếp tục khi tải lại trang. **Dừng Auto** dừng thiết bị và giữ phần đọc mã. **Dừng khẩn cấp** gửi lệnh STOP tới ESP32.
+
+### Kiểm tra ngay trước khi đóng kẹp
+
+Auto cho trụ tím **Mặc định** cần ESP32 báo `visual_gate=1`. Hệ thống dùng webcam và các chi tiết sẵn có trên băng, trụ và kẹp. Mỗi vị trí cần nằm trong vùng dự đoán hợp lệ và có mẫu kẹp mở trong bán kính 55 px trên ảnh chuẩn 640 × 480. Mẫu lấy từ một lượt đã nâng thành công khi dạy tay hoặc từ ảnh trước khi đóng kẹp của lượt thành công đã được đánh giá Tốt. Cần dạy bổ sung nếu chưa có mẫu gần vị trí gắp.
+
+1. Máy chủ gửi `SORT:GUIDE` kèm mã lượt và 13 tư thế. ESP32 dừng ở cuối bước 3 khi tay đã hạ, kẹp vẫn mở và báo `SORT:OPEN`. Sau 180 ms, máy chủ kiểm tra ba ảnh mới liên tiếp, đối chiếu vị trí hai chốt và thân trụ với mẫu cùng góc nhìn.
+2. `SORT:DECIDE` chỉ có hiệu lực đúng mã lượt và vòng đo. `CLOSE` cho phép đóng kẹp. Nếu dữ liệu đã dạy đủ để xác định sai lệch ngang nhỏ, `PLUS` hoặc `MINUS` cho nâng lên, chỉnh đế 1° rồi hạ và đo lại một lần. Nếu không đạt, `BACK` rút tay khỏi vật khi kẹp mở và về HOME.
+3. Khi không đủ bằng chứng hoặc mất tín hiệu, máy dừng. ESP32 có giới hạn chờ độc lập 3 giây. Khi đó tay có thể còn ở vị trí thấp. Kiểm tra vùng làm việc trước khi đưa tay về HOME. Khi gắp thành công, băng vẫn dừng cho đến lúc xác nhận trong giao diện.
+
+Camera cần thấy đủ thân trụ, hai chốt khi hạ, mã QR để phân loại và các chi tiết cố định để khớp khung. Khi đổi góc nhìn quá nhiều hoặc cần mở rộng tầm gắp, kiểm tra lại mẫu ở vị trí mới. Góc báo từ ESP32 là góc điều khiển servo.
 
 ## Tự căn ảnh trên trang dạy điểm
 
@@ -116,7 +126,7 @@ Mở [Dạy điểm và nội suy 6 góc](http://localhost:8099/teach). Bộ **M
 
 ## Train tay và lưu điểm từ Auto
 
-Mở [Train tay](http://localhost:8099/train-tay) để xem ảnh, vùng đã dạy, góc gắp và nâng, các bước xác nhận và nhật ký. Bấm vào ảnh chỉ xem thử, sau đó chọn **Theo tâm vật** để theo dõi camera. **Bật Auto** chạy liên tục trên máy thật, dùng tâm vật đo sau khi dừng IR. Auto trên trang vận hành cũng dùng cùng cơ chế học cho bộ trụ tím **Mặc định**. Các cấu hình khay khác dùng dữ liệu riêng.
+Mở [Train tay](http://localhost:8099/train-tay) để xem ảnh, vùng đã dạy, góc gắp và nâng, các bước xác nhận và nhật ký. Bấm vào ảnh chỉ xem thử, sau đó chọn **Theo tâm vật** để theo dõi camera. **Bật Auto** điều khiển máy thật, dùng tâm vật đo sau khi dừng IR và đợi đánh giá sau mỗi lượt thành công. Auto trên trang vận hành cũng dùng cùng cơ chế học cho bộ trụ tím **Mặc định**. Các cấu hình khay khác dùng dữ liệu riêng.
 
 Nếu vật nằm ngoài lưới và xa các mốc đã thử, Auto ước tính góc gắp và chuyển động nâng ngay tại tâm vật bằng hồi quy affine hai chiều. Vùng ước tính có viền tím trên trang Train tay. Đây là ngoại suy, có thể kém chính xác hơn nội suy trong tam giác. Cần ít nhất 6 mẫu dạy tay phân bố theo hai chiều với sai số khớp mô hình tối đa 2° trên các mẫu. Tâm phải nằm trong khoảng X và Y đã đo với dung sai 8 px, hệ số leverage tối đa 1,6. Góc gắp, góc nâng và chênh lệch từng khớp phải trong giới hạn đã quan sát. Auto không dịch băng để căn vật. Mẫu tự học được bổ sung vào lưới nhưng không dùng để nới giới hạn của mô hình ngoại suy.
 
@@ -135,7 +145,7 @@ Mở [Dạy điểm](http://localhost:8099/teach) hoặc [Bước 4 trong bảng
 ## Dạy vùng gắp trụ tím cho Auto
 
 1. Tại [Dạy điểm](http://localhost:8099/teach), chọn bộ **Mặc định** và camera đã căn. Khi băng dừng, đặt một trụ tím cùng kích thước tại vị trí cần dạy. Để kẹp ngoài ảnh, bấm **Dạy Auto · Ghi tâm trụ**. Kiểm tra dấu cộng ở đúng tâm. Không dịch vật hoặc chạy băng trong khi dạy.
-2. Dùng **Nhích tay thủ công** để căn kẹp, giữ S4 ở 90°. Với bộ trụ tím này, góc mở S5 là 63° và góc giữ là 96°. Sau khi kẹp đúng vật, bấm **Ghi góc gắp**. Nâng vật khỏi băng, giữ nguyên S0, S4 và S5. Kiểm tra vật đã nhấc lên rồi bấm **Ghi góc nâng và lưu**. Nút nhích tay điều khiển máy thật. Các nút ghi chỉ đọc góc và ảnh.
+2. Dùng **Nhích tay thủ công** để căn kẹp, giữ S4 ở 90°. Với bộ trụ tím này, góc mở S5 là 63° và góc giữ là 96°. Khi đã hạ tới điểm gắp và S5 vẫn ở 63°, bấm **Ghi kẹp mở**. Giữ nguyên S0–S4, chỉ đóng S5. Sau khi kẹp đúng vật, bấm **Ghi góc gắp**. Nâng vật khỏi băng, giữ nguyên S0, S4 và S5. Kiểm tra vật đã nhấc lên rồi bấm **Ghi góc nâng và lưu**. Nút nhích tay điều khiển máy thật. Các nút ghi chỉ đọc góc và ảnh.
 3. Dạy tối thiểu ba điểm không thẳng hàng. Để phủ cả vùng hình chữ nhật, lấy mẫu tại bốn góc có thể chạm tới và bổ sung mẫu ở giữa. **Chụp để nội suy** cho xem góc gắp và nâng ở điểm bất kỳ trong vùng. Các mẫu chỉ có một tư thế phục vụ xem trước, không tham gia Auto.
 4. Kiểm tra đường di chuyển, nhất là góc đế và độ cao khi quay. Chế độ thử một lượt qua `POST /api/pick/test-cycle` với `{"mode":"taught","dry_run":true}` kiểm tra HOME, tâm qua hai ảnh mới và QR rồi trả 13 bước. Đặt `dry_run` thành `false` sẽ điều khiển tay thật một lần, giữ băng dừng. Trạng thái thử nằm ở `/api/pick/test-status`.
 

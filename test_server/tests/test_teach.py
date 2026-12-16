@@ -27,6 +27,7 @@ def rig(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "dual_cam", cam)
     monkeypatch.setattr(server, "teach_frames", {})
     monkeypatch.setattr(server, "locate_parcel_smart", lambda *a, **kw: {"status": "empty"})
+    monkeypatch.setattr(server.TaughtLine, "detect_aligned", staticmethod(lambda image: {"status": "empty"}))
     return TestClient(server.app), uart, jpeg
 
 
@@ -98,7 +99,7 @@ def test_trial_reference_corrects_shift_and_rejects_occlusion(rig, monkeypatch):
     server.dual_cam.latest_frame = lambda slot: (encode(image), time.time())
     target = dict(status="located", objects=[{}], confidence=.94, parcel_class="parcel_ok",
                   center_px=[310, 149], obb=[[225,90], [395,90], [395,290], [225,290]])
-    monkeypatch.setattr(server, "locate_parcel_smart", lambda *a, **kw: target)
+    monkeypatch.setattr(server.TaughtLine, "detect_aligned", staticmethod(lambda image: target))
     check = client.get("/api/teach/check").json()
     assert check["view"]["state"] == "ok" and check["object"]["close"]
     assert client.get("/api/teach/check?slot=1").json()["view"]["state"] == "blocked"
@@ -208,7 +209,8 @@ def test_reference_cannot_replace_existing_frame(rig):
     uart.send.assert_not_called()
 
 
-def test_record_auto_trial_from_unobstructed_center_and_two_reports(rig, monkeypatch):
+@pytest.mark.parametrize("edge,x,y", [(None,410,190), ("top",370,86), ("top",350,99), ("bottom",373,241)])
+def test_record_auto_trial_from_unobstructed_center_and_two_reports(rig, monkeypatch, edge, x, y):
     from test_server.teach import Frame, TeachStore
     client, uart, _ = rig
     store = TeachStore(server.TEACH_DB)
@@ -217,25 +219,58 @@ def test_record_auto_trial_from_unobstructed_center_and_two_reports(rig, monkeyp
     def encode():
         return cv2.imencode(".jpg", ref)[1].tobytes()
     store.register_view(group, "a", encode())
-    for i, y in enumerate((140,240)):
+    for i, old_y in enumerate((140,240)):
         f = Frame("a", (640,480), group, time.time(), encode(), [77,1,6,136,90,96], None, "111111",
                   {"open_angle":63, "lift_pose":[77,5,11,133,90,96]})
-        store.save(str(i), f, 300, y)
-    ref[90:290,325:495] = (180,70,90)
+        store.save(str(i), f, 300, old_y)
+    left, top, right, bottom = x-85, max(0, y-100), x+85, y+100
+    ref[top:bottom,left:right] = (180,70,90)
     server.dual_cam.latest_frame = lambda slot:(encode(),time.time())
     target = dict(status="located", objects=[{}], confidence=.94, parcel_class="parcel_ok",
-                  center_px=[410,190], obb=[[325,90],[495,90],[495,290],[325,290]])
+                  center_px=[x,y], obb=[[left,top],[right,top],[right,bottom],[left,bottom]])
     monkeypatch.setattr(server.ParcelOBBLocator, "default", lambda: Mock(locate=Mock(return_value=target)))
     uart.send.side_effect = lambda cmd: uart._parse_rx("ARM:DIAG:outputs=111111,home_set=1")
-    path = "/api/teach/trial/" + client.post("/api/teach/trial/start").json()["id"]
+    start = "/api/teach/trial/start"
+    if edge:
+        other = "top" if edge == "bottom" else "bottom"
+        assert client.post(start, params={"edge": other}).status_code == 409
+    draft = client.post(start, params={"edge": edge} if edge else {}).json()
+    assert draft["center_px"] == [x,y] and draft["edge"] == edge
+    path = "/api/teach/trial/" + draft["id"]
     uart.read_pose.return_value = [88,1,6,136,90,96]
     assert client.post(path+"/lift").status_code == 409
+    if edge:
+        assert client.post(path+"/open").status_code == 409
+        uart.read_pose.return_value = [88,1,6,136,90,63]
+        ref_open = dict(message="ok", bottom_px=[x,y+100], lateral_ratio=.01, rim_ratio=.45,
+                        pins_px=[[x-120,y],[x+120,y]], span_px=240)
+        monkeypatch.setattr(server, "measure_open_grip", lambda image, *, before: ref_open)
+        assert client.post(path+"/open").is_success
+        uart.read_pose.return_value = [89,1,6,136,90,96]
+        assert client.post(path+"/grip").status_code == 409
+        uart.read_pose.return_value = [88,1,6,136,90,96]
     assert client.post(path+"/grip").is_success
     assert client.post(path+"/lift").status_code == 409
     uart.read_pose.return_value = [88,5,11,133,90,96]
+    with monkeypatch.context() as guard:
+        guard.setattr(server, "stationary_cylinder", lambda grip, raised: True)
+        assert client.post(path+"/lift").status_code == 409
+        assert store.photo(draft["id"]) is None
     assert client.post(path+"/lift").is_success
     assert client.post(path+"/lift").status_code == 409
-    assert len(client.get("/api/teach/map").json()["auto"]["triangles"]) == 1
+    mapping = client.get("/api/teach/map").json()
+    assert len(mapping["auto"]["triangles"]) == 1
+    if edge:
+        assert len(mapping["points"]) == 3
+        from test_server.visual_gate import approved_references
+        assert mapping["points"][-1]["trial"]["edge"] == edge
+        vision = server.TaughtLine("a", store.reference(group), mapping["points"], store=store)
+        assert approved_references(vision, [x,y]) == [(0., ref_open)]
+        assert vision.check_position({"center_px":[x,y]})["method"] == "edge_taught"
+        assert mapping["edge_guides"][edge] == ({"top": [370,86], "bottom": [373,241]}[edge])
+        assert mapping["edge_radii"] == {"top": 26, "bottom": 22}
+        assert vision.edge_sample([x+9,y], edge) is None
+        return
     shot = client.post("/api/teach/capture?with_pose=false").json()
     result = client.get("/api/teach/"+shot["id"]+"/predict?x=350&y=190").json()
     assert result["auto"] and result["pose"][0] == result["above_pose"][0] == 82
@@ -263,3 +298,22 @@ def test_fractional_camera_shift_rotates_back_to_teaching_frame(tmp_path):
     damaged = image.copy()
     damaged[360:420,480:540] = image[360:420,475:535]
     assert check_view(ref,"cam",damaged)["state"] == "blocked"
+
+
+@pytest.mark.parametrize("x,y", [(370, 86), (373, 241)])
+def test_first_edge_center_is_visible_without_enabling_motion(rig, monkeypatch, x, y):
+    client, uart, _ = rig
+    image = np.random.default_rng(21).integers(0, 255, (480, 640, 3), dtype=np.uint8)
+    encode = lambda: cv2.imencode(".jpg", image)[1].tobytes()
+    server.TeachStore(server.TEACH_DB).register_view("Mặc định", "a", encode())
+    server.dual_cam.latest_frame = lambda slot: (encode(), time.time())
+    assert "center_px" not in client.get("/api/teach/check").json()["object"]
+    top = max(0, y-100)
+    image[top:y+100, x-85:x+85] = (180,70,90)
+    target = dict(status="located", objects=[{}], confidence=.94, parcel_class="parcel_ok",
+                  center_px=[x,y], obb=[[x-85,top], [x+85,top], [x+85,y+100], [x-85,y+100]])
+    monkeypatch.setattr(server.TaughtLine, "detect_aligned", staticmethod(lambda image: target))
+    assert client.get("/api/teach/check").json()["object"] == {"center_px":[x,y], "untrained":True}
+    assert client.get("/api/teach/map").json()["auto"] is None
+    assert client.get(f"/api/train-tay/preview?x={x}&y={y}").status_code == 409
+    uart.send.assert_not_called()

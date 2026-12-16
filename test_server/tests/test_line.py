@@ -432,3 +432,168 @@ def test_auto_realigns_after_vibration_and_averages_only_new_stable_frames(monke
         assert "STOP" not in sent and sum(c.startswith("SORT:PICK:") for c in sent)==1
         ctrl.stop()
     asyncio.run(exercise())
+
+
+def test_remote_depth_is_not_transferred_to_untaught_base():
+    line = _cylinder_map()
+    for xy in ([377,229], [378,226], [373,241], [370,86]):
+        with pytest.raises(ValueError):
+            line.check_position({"center_px":xy})
+    assert line.check_position({"center_px":[304,232]})["pose"][0] == 77
+
+
+def test_top_edge_requires_visible_body_and_measured_location():
+    line = _cylinder_map()
+    for p in line.points:
+        p["trial"]["photo_stage"] = "before"
+    contour = np.int32([[[280,-3]],[[446,-5]],[[446,198]],[[280,198]]])
+    image = np.zeros((480,640,3), np.uint8)
+    found = {"center_px":[362,117]}
+    assert not line.top_edge_supported(image, found, contour)
+    image[65:214,285:438] = (180,70,90)
+    assert line.top_edge_supported(image, found, contour)
+    assert not line.top_edge_supported(image, found, contour - [0,30])
+    assert not line.top_edge_supported(image, {"center_px":[300,115]}, contour)
+    image[170:] = 0
+    assert not line.top_edge_supported(image, found, contour)
+
+
+def test_clipped_box_with_short_rim_needs_matching_manual_photo():
+    line = _cylinder_map()
+    point = next(p for p in line.points if p["center_px"] == [361,110])
+    point["trial"].update(photo_stage="before", open_reference={"pose": [83,2,10,144,90,63]})
+    found = {"center_px": [358,112]}
+    contour = np.int32([[[255,-14]],[[442,-9]],[[442,190]],[[255,190]]])
+    image = np.zeros((480,640,3), np.uint8)
+    image[79:205,284:436] = (180,70,90)
+    def accepted():
+        return line.top_edge_supported(image, found, contour)
+    assert not accepted()
+    line.store = Mock()
+    line.store.photo.return_value = None
+    assert not accepted()
+    line.store.photo.return_value = cv2.imencode(".jpg", image)[1].tobytes()
+    assert accepted()
+    line.store.photo.assert_called_with(point["id"])
+    assert not line.top_edge_supported(image, found, contour - [0, 10])
+    assert not line.top_edge_supported(image, {"center_px": [352,112]}, contour)
+    point["trial"]["source"] = "auto"
+    assert not accepted()
+    del point["trial"]["source"]
+    line.store.photo.return_value = cv2.imencode(".jpg", np.roll(image, 12, axis=0))[1].tobytes()
+    assert not accepted()
+    image[202:] = 0
+    line.store.photo.return_value = cv2.imencode(".jpg", image)[1].tobytes()
+    assert not accepted()
+
+
+def test_edge_box_visible_without_false_qr_count():
+    scan = BatchScan(lambda slot: None, lambda msg: None)
+    scan.record({"frame_size":[640,480],"objects":[
+        {"partial":True,"obb":[[280,0],[450,0],[450,165],[280,165]],"binding_state":"scanning"}
+    ]}, time.time())
+    assert scan.objects[0]["state"] == "partial" and scan.count == 0
+
+
+def test_edge_teaching_and_detection_share_lower_rim_coordinates():
+    from test_server.teach import normalize_cylinder, validate_cylinder
+    image = np.zeros((480,640,3), np.uint8)
+    image[52:185,295:441] = (180,70,90)
+    obj = dict(center_px=[370,105], bbox=[289,23,451,187], confidence=.92,
+               parcel_class="parcel_ok", obb=[[289,23],[451,23],[451,187],[289,187]])
+    found = normalize_cylinder(dict(status="located", objects=[obj], **obj), image)
+    assert found["center_px"] == [370,86] and not validate_cylinder(found, image)
+    image[41:60,210:325] = (180,70,90)  # roller connects to the purple cap
+    assert normalize_cylinder(dict(status="located", objects=[obj], **obj), image)["center_px"] == [370,86]
+    assert not normalize_cylinder(dict(status="multiple", objects=[obj,obj]), image).get("rim_verified")
+    line = _cylinder_map()
+    for edge, xy in (("top",[370,86]),("bottom",[373,241])):
+        p = line.points[2]
+        new = dict(p, id=edge, center_px=xy, trial={**p["trial"], "edge":edge, "photo_stage":"before"})
+        trained = type(line)("usb",line.ref,[*line.points,new])
+        result = trained.check_position({"center_px":[xy[0]+2,xy[1]-3]})
+        assert result["method"] == "edge_taught" and result["samples"] == [edge]
+        assert result["pose"] == p["pose"] and result["above_pose"] == p["above_pose"]
+
+def test_partial_target_message_mentioning_qr_is_not_a_decode_failure(monkeypatch):
+    from test_server import pick_controller as pc
+    vision = _cylinder_map()
+    jpeg = cv2.imencode(".jpg", np.zeros((480,640,3), np.uint8))[1].tobytes()
+    message = "Cần thấy đủ mã QR và dạy điểm gắp ở đây."
+    monkeypatch.setattr(pc, "LOCATE_TIMEOUT_SECONDS", .45)
+    monkeypatch.setattr(vision, "locate", lambda _: dict(status="partial", message=message))
+    sent = []
+    ctrl = pc.PickController(lambda cmd: sent.append(cmd) or True, lambda: True,
+                             lambda: "usb", lambda: (jpeg, time.time()))
+    async def exercise():
+        ctrl.start(vision)
+        ctrl.on_serial("SORT:READY")
+        ctrl.on_serial("SORT:HELD_IR")
+        await asyncio.wait_for(ctrl.worker, 2)
+        assert ctrl.state == "fault" and ctrl.message == message
+        assert not any(cmd.startswith("SORT:PICK:") for cmd in sent)
+    asyncio.run(exercise())
+
+
+def test_top_gap_interpolates_only_between_verified_manual_photos():
+    from test_server.taught_line import TaughtLine
+
+    def point(key, x, y, base, shoulder, elbow, wrist, edge):
+        grip = [base, shoulder, elbow, wrist, 90, 96]
+        lift = [base, shoulder+4, elbow+5, wrist-3, 90, 96]
+        return dict(id=key, center_px=[x,y], pose=grip, outputs="111111",
+                    trial=dict(open_angle=63, lift_pose=lift, photo_stage="before", edge=edge,
+                               open_reference=dict(pose=grip[:5]+[63])))
+
+    points = [point("left",360,88,82,5,13,147,"top"),
+              point("right",381,92,84,3,13,149,"top"),
+              point("inner",366,112,83,6,10,144,None)]
+    line = TaughtLine("usb", {"camera":"usb"}, points)
+    def photo(x, y):
+        im = np.zeros((480,640,3), np.uint8)
+        im[65:y+99,x-76:x+76] = (180,70,90)
+        return im
+    images = {p["id"]:cv2.imencode(".jpg",photo(*p["center_px"]))[1].tobytes() for p in points}
+    line.store = Mock()
+    line.store.photo.side_effect = images.get
+    contour = np.int32([[[280,-4]],[[450,-6]],[[450,195]],[[280,195]]])
+    for xy in ([370.5,90], [370,95]):
+        found = dict(center_px=xy, rim_verified=True)
+        assert line.edge_sample(xy) is None
+        assert line.top_edge_supported(photo(370, int(xy[1])), found, contour)
+        prediction = line.check_position(found)
+        assert prediction["method"] == "delaunay"
+        assert prediction["pose"][0] == prediction["above_pose"][0] == 83
+        assert prediction["above_pose"][1] == prediction["pose"][1]+4
+    assert not line._interpolated_top(photo(370,89), [370,89])
+    assert not line._interpolated_top(photo(370,100), [370,95])
+    assert not line._interpolated_top(photo(367,110), [367,110])
+    assert not line.top_edge_supported(photo(370,95), found, contour-[0,22])
+    points[1]["trial"]["source"] = "auto"
+    assert not line._interpolated_top(photo(370,95), [370,95])
+    del points[1]["trial"]["source"]
+    line.reviews = [dict(rating="bad", at=1, reviewed_at=2, x=381, y=92,
+                         pose=points[1]["pose"], above_pose=points[1]["trial"]["lift_pose"])]
+    assert not line._interpolated_top(photo(370,95), [370,95])
+
+
+def test_startup_wait_only_connects_the_pinned_controller_once(monkeypatch):
+    uart = server.SerialManager()
+    uart.port = "usb-controller"
+    uart.send = Mock()
+    uart.connect = Mock(side_effect=lambda port: setattr(uart, "connected", True))
+    uart.initial_stop_pending = True
+    monkeypatch.setattr(server, "serial_mgr", uart)
+    monkeypatch.setattr(server, "detect_serial_ports", Mock(side_effect=[["other"], [uart.port]]))
+    ticks = []
+    async def tick(_):
+        ticks.append(1)
+        if len(ticks) == 2:
+            uart.connected = False
+        if len(ticks) == 3:
+            raise asyncio.CancelledError
+    monkeypatch.setattr(server.asyncio, "sleep", tick)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(server.poll_serial_status(uart.port))
+    uart.connect.assert_called_once_with(uart.port)
+    assert [c.args[0] for c in uart.send.call_args_list] == ["STOP", "BELT:STATUS"]

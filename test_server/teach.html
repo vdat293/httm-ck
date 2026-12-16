@@ -394,6 +394,8 @@
           grid-template-columns: repeat(2, 1fr);
         }
       }
+      #edgeModes button[aria-pressed="true"] { color: #081d22; background: #56e3bf; }
+      #edgeGuide { line-height: 1.5; color: #ffd070; }
     </style>
   </head>
   <body>
@@ -438,12 +440,19 @@
             ><button id="preview">Chụp để nội suy</button><button id="back" disabled>Trực tiếp</button>
           </div>
           <div class="hint" id="trialPanel">
+            <div class="row" id="edgeModes">
+              <button id="topEdge" aria-pressed="false">Dạy mép trên</button>
+              <button id="bottomEdge" aria-pressed="false">Dạy mép dưới</button>
+              <button id="freeEdge" aria-pressed="true">Tự chọn</button>
+            </div>
+            <p id="edgeGuide" role="status" hidden></p>
             <div class="row">
               <button id="trial" class="primary">Dạy Auto · Ghi tâm trụ</button>
+              <button id="retakeOpen" hidden>Ghi lại kẹp mở</button>
               <button id="cancelTrial" hidden>Hủy mẫu</button>
             </div>
             <p id="trialHelp">Dừng băng, đặt trụ tím tại một góc vùng gắp, để tay máy ngoài ảnh rồi ghi tâm.
-              Tiếp theo ghi góc gắp và góc nâng. Các nút ghi chỉ đọc dữ liệu.</p>
+              Tiếp theo ghi kẹp mở tại điểm gắp, góc gắp và góc nâng. Các nút ghi chỉ đọc dữ liệu.</p>
           </div>
           <div class="hint" id="verification">
             <div class="bar">

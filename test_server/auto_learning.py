@@ -9,7 +9,7 @@ import numpy as np
 
 from test_server.picking import decode_jpeg
 from test_server.teach import Frame
-from test_server.view_alignment import check_view, rectify
+from test_server.view_alignment import check_view, lift_view, rectify
 
 
 def purple_blob(image):
@@ -34,6 +34,7 @@ class LiftEvidence:
         if area < 5500 or width < 95 or abs(x-center[0]) > 45 or abs(y-center[1]) > 65:
             raise ValueError("Chưa tách rõ thân trụ trước khi gắp.")
         self.remaining = 0
+        self.displaced = 0
         self.growth = 0
         self.lifted = False
         self.clear_frames = 0
@@ -44,6 +45,9 @@ class LiftEvidence:
         present = (abs(x-bx) < 35 and abs(y-by) < 35 and .65*ba < area < 1.4*ba
                    and .8*bw < width < 1.2*bw)
         self.remaining = self.remaining + 1 if present else 0
+        shifted = (not self.lifted and not present and .55*ba < area < 1.6*ba
+                   and .75*bw < width < 1.25*bw and 35 <= np.hypot(x-bx, y-by) <= 150)
+        self.displaced = self.displaced + 1 if shifted else 0
         if not self.lifted:
             # Reject simple translation, disappearance, or a single noisy exposure.
             larger = (width >= 1.35*bw and area >= 1.8*ba and y < by-20
@@ -72,16 +76,18 @@ class AutoTrial:
         self.last_frame = stamp
         self.ir_clear = self.home = self.aligned = False
         self.evidence = None
+        self.initial_view = {}
         self.saved_jpeg = None
-        self.grip_jpeg = None
-        self.grip_at = None
-        self.lift_jpeg = None
-        self.lift_at = None
+        self.open_since = None
+        self.visual = None
+        self.preclose = None
+        self.preclose_finished = False
         self.after_jpeg = None
         self.after_at = None
         self.failure = None
         # ESP32 reports commanded joint angles, not physical encoder readings.
         steps = vision.steps(found, zone)
+        self.open_pose_line = "SORT:POSE:" + ",".join(map(str, steps[2]))
         self.expected = [steps[i] for i in (3, 4, 8)]
         self.confirmed = 0
         x, y = self.center
@@ -99,9 +105,48 @@ class AutoTrial:
         view = check_view(self.vision.ref, self.vision.setup.camera_uid, image)
         if view["state"] != "ok":
             raise ValueError("Không xác minh được mốc camera trước khi gắp.")
+        self.initial_view = view
         aligned = rectify(image, view)
         self.evidence = LiftEvidence(aligned, self.center)
         self.saved_jpeg = cv2.imencode(".jpg", aligned, [cv2.IMWRITE_JPEG_QUALITY, 95])[1].tobytes()
+
+    def correct_yaw(self, delta):
+        # Never mutate a shared taught pose. Verification and learning must
+        # refer to the corrected angles actually sent to the servos.
+        grip, lift = [list(p) for p in self.expected[:2]]
+        grip[0] += delta
+        lift[0] += delta
+        self.expected[:2] = [grip, lift]
+        self.open_pose_line = "SORT:POSE:" + ",".join(map(str, grip[:5] + self.vision.WAYPOINT[5:]))
+        self.prediction = dict(self.prediction, method="visual_corrected",
+                               base_pose=self.prediction["pose"], base_above_pose=self.prediction["above_pose"],
+                               pose=grip, above_pose=lift, adjustment=[delta,0,0,0])
+        self.preclose = None
+        self.duplicate = any(
+            (p["pose"] == grip and p["above_pose"] == lift)
+            or max(abs(a-b) for a,b in zip(self.center, p["center_px"])) < 5 for p in self.vision.points
+        )
+
+    def capture_preclose(self, line, camera):
+        """Keep the latest fresh frame bracketed by two down-and-open reports.
+
+        The first change of pose ends the window, even though the fully
+        closed pose is acknowledged considerably later.
+        """
+        if self.preclose_finished or self.confirmed or not line.startswith("SORT:POSE:"):
+            return
+        if line != self.open_pose_line:
+            if self.open_since is not None:
+                self.preclose_finished = True
+            return
+        now = time.time()
+        if self.open_since is None:
+            self.open_since = now
+            return
+        jpeg, stamp = camera()[:2]
+        if (jpeg and self.open_since < stamp <= now and now-stamp <= .12
+                and (self.preclose is None or stamp > self.preclose[0])):
+            self.preclose = (stamp, jpeg)
 
     def serial(self, line):
         if line.startswith("SORT:POSE:") and self.confirmed < len(self.expected):
@@ -118,19 +163,33 @@ class AutoTrial:
         image = decode_jpeg(jpeg)
         if image is None or image.shape[1::-1] != self.vision.setup.frame_size:
             raise ValueError("Mất ảnh trong lúc gắp.")
-        if stage == 1 and self.grip_jpeg is None:
-            self.grip_jpeg, self.grip_at = jpeg, stamp
-        elif stage == 2 and self.lift_jpeg is None:
-            self.lift_jpeg, self.lift_at = jpeg, stamp
+        if stage == 3 and self.after_at is None:
+            # Count a miss only from frames after release.
+            self.evidence.remaining = self.evidence.displaced = 0
         # The arm can cover a marker briefly. Do not count those frames as
         # evidence, and never apply an old transform to a newly shifted image.
         view = check_view(self.vision.ref, self.vision.setup.camera_uid, image)
+        if view["state"] != "ok":
+            fallback = lift_view(self.vision.ref, image, self.initial_view)
+            if stage in (1, 2):
+                view = fallback or view
+            elif stage == 3 and fallback and not self.evidence.lifted:
+                # Occluded edges can prove that a parcel is still present,
+                # but cannot verify a successful pick.
+                self.evidence.observe(rectify(image, fallback))
+                self.evidence.clear_frames = self.evidence.growth = 0
+                self.evidence.lifted = False
+                self.aligned = max(self.evidence.remaining, self.evidence.displaced) >= 3
+                self.after_jpeg, self.after_at = jpeg, stamp
+                self.last_frame = stamp
+                return
         self.aligned = False
         if view["state"] == "ok":
             self.evidence.observe(rectify(image, view))
-            self.aligned = stage == 3 and (self.evidence.clear_frames >= 3 or self.evidence.remaining >= 3)
+            self.aligned = stage == 3 and max(self.evidence.clear_frames, self.evidence.remaining,
+                                               self.evidence.displaced) >= 3
         else:
-            self.evidence.growth = self.evidence.clear_frames = self.evidence.remaining = 0
+            self.evidence.growth = self.evidence.clear_frames = self.evidence.remaining = self.evidence.displaced = 0
         if stage == 3:
             self.after_jpeg, self.after_at = jpeg, stamp
         self.last_frame = stamp
@@ -143,20 +202,10 @@ class AutoTrial:
             items["before"] = (self.stamp, before)
         if self.after_jpeg:
             items["after"] = (self.after_at or self.last_frame, self.after_jpeg)
-        if self.grip_jpeg:
-            items["confirm"] = (self.grip_at or self.last_frame, self.grip_jpeg)
-            stage = "grip"
-        elif self.lift_jpeg:
-            items["confirm"] = (self.lift_at or self.last_frame, self.lift_jpeg)
-            stage = "lift"
-        elif self.after_jpeg:
-            items["confirm"] = (self.after_at or self.last_frame, self.after_jpeg)
-            stage = "after"
-        elif before:
-            items["confirm"] = (self.stamp, before)
-            stage = "before"
-        else:
-            stage = None
+        stage = None
+        if self.preclose:
+            items["confirm"] = self.preclose
+            stage = "preclose"
         return items, stage
 
     def status(self):
@@ -167,7 +216,8 @@ class AutoTrial:
 
     def missed(self):
         return (not self.failure and self.confirmed == 3 and self.aligned and self.evidence is not None
-                and self.evidence.remaining >= 3 and 0 <= time.time()-self.last_frame <= .8)
+                and max(self.evidence.remaining, self.evidence.displaced) >= 3
+                and 0 <= time.time()-self.last_frame <= .8)
 
     def verify(self):
         if self.failure:

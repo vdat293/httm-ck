@@ -219,16 +219,18 @@ async function loadHistory() {
     const names = { success: "Thành công", failed: "Thất bại", interrupted: "Đã dừng",
                     unverified: "Chưa rõ", pending: "Đang gắp" };
     const reviewLabels = { good: ["Đạt chuẩn", "good"], needs_tune: ["Chưa đủ tốt", "tune"], bad: ["Không đạt", "bad"] };
-    const stageLabels = { grip: "lúc kẹp", lift: "lúc nâng", after: "cuối chu trình", before: "trước gắp" };
+    const stageLabels = { preclose: "trước khi đóng kẹp", grip: "lúc kẹp", lift: "lúc nâng", after: "cuối chu trình", before: "trước gắp" };
     for (const entry of data.entries) {
       const li = document.createElement("li");
-      if (!entry.has_photo) li.className = "no-photo";
-      if (entry.has_photo) {
+      const missingPreclose = entry.capture_mode === "preclose" && !entry.photos.includes("confirm");
+      if (!entry.has_photo || missingPreclose) li.className = "no-photo";
+      if (entry.has_photo && !missingPreclose) {
         const img = document.createElement("img");
         img.className = "thumb";
         img.loading = "lazy";
-        img.alt = "Ảnh xác nhận gắp " + pointText(entry.center);
-        img.src = "/api/train-tay/history/" + encodeURIComponent(entry.id) + "/image?kind=confirm";
+        const kind = entry.photos.includes("confirm") ? "confirm" : entry.photos[0];
+        img.alt = (stageLabels[entry.photo_stage || kind] || "Ảnh lượt gắp") + " " + pointText(entry.center);
+        img.src = "/api/train-tay/history/" + encodeURIComponent(entry.id) + "/image?kind=" + kind;
         img.title = "Bấm để xem ảnh lớn & đánh giá";
         img.onclick = () => openReviewDialog(entry);
         li.append(img);
@@ -254,7 +256,8 @@ async function loadHistory() {
       summary.textContent =
         "Gắp " + entry.pose.join("° ") + "°" +
         (adjText ? " (chỉnh " + adjText + ")" : "") +
-        (entry.photo_stage ? " · Ảnh " + (stageLabels[entry.photo_stage] || entry.photo_stage) : "");
+        (entry.photo_stage ? " · Ảnh " + (stageLabels[entry.photo_stage] || entry.photo_stage) :
+          missingPreclose && entry.outcome !== "pending" ? " · Thiếu ảnh trước khi đóng kẹp" : "");
       const lines = [
         entry.message,
         ...(entry.alignment ? [alignmentText(entry.alignment)] : []),
@@ -392,6 +395,7 @@ function render() {
   $("point").textContent = point ? pointText(point) + " px" : "Chờ tâm vật";
   $("title").textContent = preview ? "Xem thử góc" : candidate ? "Góc đang chạy" : "Góc dự kiến";
   const descriptions = {
+    visual_corrected: "Đã chỉnh đế sau khi đo kẹp mở",
     human_approved: "Ưu tiên góc đã đánh giá Đạt chuẩn",
     rl_policy: "Bộ não RL tự hiệu chỉnh từ các mẫu đạt chuẩn gần đây",
     review_tuned: "Tự điều chỉnh ±1–2° từ đánh giá thực tế",
@@ -400,6 +404,7 @@ function render() {
     affine: "Tự ước tính ngoài lưới từ các mẫu đã dạy · Gắp tại chỗ",
     segment: "Nội suy dọc đoạn nối",
     delaunay: "Nội suy trong tam giác",
+    edge_taught: "Góc đã dạy tại mép băng",
     nearest_snap: "Dùng điểm đã thử gần nhất",
   };
   const adjLabel = prediction?.adjustment ? formatDelta(prediction.adjustment) : "";
@@ -615,7 +620,8 @@ function openReviewDialog(entry) {
   const tabs = $("dlgPhotoTabs");
   tabs.replaceChildren();
   const kinds = entry.photos || [];
-  const kindNames = { confirm: "Lúc xác nhận gắp", before: "Trước gắp", after: "Sau gắp" };
+  const kindNames = { confirm: entry.photo_stage === "preclose" ? "Trước khi đóng kẹp" : "Ảnh xác nhận cũ",
+                      before: "Trước khi hạ tay", after: "Sau gắp" };
   if (kinds.length) {
     photoWrap.hidden = false;
     const setKind = (k) => {
@@ -638,8 +644,19 @@ function openReviewDialog(entry) {
     photoWrap.hidden = true;
     $("dlgPhoto").removeAttribute("src");
   }
+  if (entry.photo_stage === "preclose") {
+    api("train-tay/history/" + encodeURIComponent(entry.id) + "/alignment")
+      .then((result) => {
+        if (dialogEntry === entry)
+          $("dlgMeta").textContent = "Trước khi đóng kẹp · " + result.message + "\n" + $("dlgMeta").textContent;
+      })
+      .catch(() => {}); // The measurement is optional.
+  }
   const adj = formatDelta(entry.adjustment);
   $("dlgMeta").textContent = [
+    ...(entry.visual_checks || []).map((v) => v.reason),
+    ...(entry.capture_mode === "preclose" && !kinds.includes("confirm")
+      ? ["Thiếu ảnh trước khi đóng kẹp. Chỉ có ảnh tham khảo ở thời điểm khác."] : []),
     "Thời gian: " + new Date(entry.at * 1000).toLocaleString("vi-VN") + " · Trạng thái: " + entry.outcome,
     "Gắp: " + entry.pose.join("° ") + "° | Nâng: " + entry.above_pose.join("° ") + "°",
     ...(entry.base_pose && adj ? ["Nội suy gốc: " + entry.base_pose.join("° ") + "° · Đã chỉnh: " + adj] : []),
@@ -727,7 +744,7 @@ async function continueFromBar(rating) {
   $("feedback").textContent = "";
   $("barGood").disabled = $("barTune").disabled = true;
   try {
-    await api("line/review-continue", "POST", { rating, delta: null, note: "" });
+    await api("line/review-continue", "POST", { attempt_id: current.pending_review.attempt_id, rating, delta: null, note: "" });
     nextHistory = nextCheck = nextMap = 0;
     loadHistory();
   } catch (e) {

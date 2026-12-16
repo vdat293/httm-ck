@@ -288,10 +288,15 @@ def test_repeat_success_can_resolve_rounding_only_near_verified_sample():
     assert prefer_verified(estimate,[365,146],[p],[row,row,(*row[:4],0,1)]) == estimate
 
 
-def test_attempt_saves_confirmation_photo_at_grip_and_serves_image(training, monkeypatch):
+def test_attempt_saves_preclose_photo_and_serves_image(training, monkeypatch):
     ctrl, store = training
     trial = ctrl.learning
     grip_img = photo("before")
+    open_img = photo("pushed")
+    ctrl.on_serial(trial.open_pose_line)
+    frame_at = time.time()
+    ctrl.frame = lambda: (open_img, frame_at)
+    ctrl.on_serial(trial.open_pose_line)
     ctrl.on_serial("SORT:POSE:" + ",".join(map(str, trial.expected[0])))
     trial.observe(grip_img, time.time() - .35, 1)
     ctrl.on_serial("SORT:POSE:" + ",".join(map(str, trial.expected[1])))
@@ -311,10 +316,10 @@ def test_attempt_saves_confirmation_photo_at_grip_and_serves_image(training, mon
     entry = hist["entries"][0]
     assert entry["outcome"] == "success"
     assert entry["has_photo"] is True
-    assert entry["photo_stage"] == "grip"
+    assert entry["photo_stage"] == "preclose"
     assert set(entry["photos"]) >= {"confirm", "before", "after"}
     resp = client.get(f"/api/train-tay/history/{entry['id']}/image?kind=confirm")
-    assert resp.status_code == 200 and resp.content == grip_img
+    assert resp.status_code == 200 and resp.content == open_img and resp.content != grip_img
     assert client.get(f"/api/train-tay/history/{entry['id']}/image?kind=after").status_code == 200
     assert client.get("/api/train-tay/history/missing/image").status_code == 404
 
@@ -445,12 +450,20 @@ def test_review_pause_holds_belt_until_operator_rates_and_only_saves_good(traini
 
     # Pick #1 succeeds -> pauses belt for operator review, does NOT auto-save into samples yet.
     base_pose = list(ctrl.learning.prediction["pose"])
+    ctrl.on_serial(ctrl.learning.open_pose_line)
+    capture = (photo("before"), time.time())
+    ctrl.frame = lambda: capture
+    ctrl.on_serial(ctrl.learning.open_pose_line)
     observe_cycle(ctrl)
     ctrl.on_serial("SORT:DONE")
     assert ctrl.state == "awaiting_review" and ctrl.active
     assert ctrl.pending_review is not None and ctrl.pending_review["has_photo"]
     assert sent[-1] == "STOP"
     assert len(points(store)) == 3  # Still only the 3 manual samples!
+
+    stale = client.post("/api/line/review-continue", json={"attempt_id": "previous", "rating": "good"})
+    assert stale.status_code == 409 and ctrl.state == "awaiting_review"
+    assert sent[-1] == "STOP" and len(points(store)) == 3
 
     # Intentional pause STOP ack must NOT kill Auto.
     ctrl.on_serial("LOG:EMERGENCY_STOP")
@@ -555,3 +568,45 @@ def test_rl_policy_generalizes_approved_correction_and_excludes_poisoned_auto(tr
     assert prof["rl_policy"]["experiences"]
     assert prof["rl_policy"]["experiences"][0]["delta"] == [1, 0, 0, 0]
     assert prof["rl_policy"]["experiences"][0]["reward"] == 1.0
+
+
+def test_missing_preclose_never_substitutes_lift_or_after(training):
+    ctrl, store = training
+    trial = ctrl.learning
+    stale = (photo("before"), time.time()-1)
+    ctrl.frame = lambda: stale
+    ctrl.on_serial(trial.open_pose_line)
+    ctrl.on_serial(trial.open_pose_line)
+    ctrl.on_serial(trial.open_pose_line.rsplit(",", 1)[0] + ",70")
+    ctrl.frame = lambda: (photo("lift"), time.time())
+    ctrl.on_serial(trial.open_pose_line)
+    observe_cycle(ctrl)
+    ctrl.on_serial("SORT:DONE")
+    assert trial.photos()[1] is None
+    assert trial.vision.history.photo(trial.key, "confirm") is None
+    assert trial.vision.history.photo(trial.key, "after")
+
+
+def test_shifted_cylinder_is_a_miss(training):
+    ctrl, store = training
+    observe_cycle(ctrl, kind="pushed", end="pushed")
+    ctrl.on_serial("SORT:DONE")
+    assert ctrl.history[0]["outcome"] == "failed"
+    assert len(points(store)) == 3
+
+def test_dont_copy_wrist_correction_across_belt_or_reuse_after_miss(training):
+    from test_server.pick_history import apply_review_adjustment
+    ctrl, _ = training
+    vision = ctrl.vision
+    base = ctrl.learning.prediction
+    grip, lift = list(base["pose"]), list(base["above_pose"])
+    grip[3] += 1
+    lift[3] += 1
+    approved = dict(id="approved", x=369, y=141, at=1, reviewed_at=2, rating="good",
+                    pose=grip, above_pose=lift, feedback=1, base_pose=None, delta=None)
+    def choose(center, reviews):
+        return apply_review_adjustment(base, center, vision.points, reviews)
+    assert choose((369,141), [approved])["pose"] == grip
+    assert choose((366,143), [approved])["pose"] == base["pose"]
+    miss = dict(approved, id="miss", x=366, y=143, at=3, reviewed_at=None, rating=None, feedback=-1)
+    assert choose((369,141), [miss, approved])["pose"] == base["pose"]

@@ -23,6 +23,8 @@ const names = {
 };
 const zoneNames = { BAC: "Miền Bắc", TRUNG: "Miền Trung", NAM: "Miền Nam", ERROR: "Lỗi QR" };
 const methodNames = {
+  edge_taught: "Mẫu đã dạy tại mép băng",
+  visual_corrected: "Đã chỉnh đế sau khi đo kẹp mở",
   human_approved: "Góc đã duyệt chuẩn",
   rl_policy: "Bộ não RL hiệu chỉnh",
   review_tuned: "Tự chỉnh ±1–2° sau đánh giá",
@@ -80,7 +82,8 @@ function boxes(data) {
     ctx.font = "bold 14px system-ui";
     const width = Math.min(canvas.width, ctx.measureText(obj.label).width + 20);
     const x = Math.max(0, Math.min(canvas.width - width, Math.min(...obj.obb.map((p) => p[0]))));
-    const y = Math.max(0, Math.min(...obj.obb.map((p) => p[1])) - 29);
+    const top = Math.min(...obj.obb.map((p) => p[1]));
+    const y = top < 29 ? Math.min(canvas.height - 26, Math.max(...obj.obb.map((p) => p[1])) + 3) : top - 29;
     ctx.fillStyle = "#061722eb";
     ctx.fillRect(x, y, width, 26);
     ctx.fillStyle = color;
@@ -104,6 +107,7 @@ function logs(events) {
     time.textContent = e.ts;
     label.textContent =
       names[e.msg] ||
+      (e.msg.startsWith("SORT:OPEN:") && (e.msg.endsWith(":1") ? "Đang đo lại sau khi chỉnh đế." : "Đã hạ tay. Đang đo khi kẹp mở.")) ||
       (e.msg.startsWith("Connected to ")
         ? "Đã nối ESP32"
         : e.msg.startsWith("Disconnected from ")
@@ -135,7 +139,7 @@ function renderReviewGate(d) {
   $("rateTune").disabled = submittingReview;
   if (activeReviewId === rev.attempt_id) return;
   activeReviewId = rev.attempt_id;
-  const hasPhoto = !!rev.has_photo;
+  const hasPhoto = rev.photo_stage === "preclose" && rev.photos.includes("confirm");
   gate.classList.toggle("no-photo", !hasPhoto);
   $("reviewPhotoLink").hidden = !hasPhoto;
   if (hasPhoto) {
@@ -151,6 +155,8 @@ function renderReviewGate(d) {
   $("reviewMethod").hidden = !mText;
   $("reviewMethod").textContent = mText;
   const infoLines = [
+    ...(rev.visual_checks || []).map((v) => v.reason),
+    hasPhoto ? "Ảnh khi tay đã hạ, ngay trước khi đóng kẹp." : "Không có ảnh đúng thời điểm trước khi đóng kẹp.",
     "Gắp: " + rev.pose.join("° ") + "°  |  Nâng: " + rev.above_pose.join("° ") + "°",
   ];
   if (rev.base_pose && adj)
@@ -159,6 +165,14 @@ function renderReviewGate(d) {
     "Chọn Tốt để lưu mẫu chuẩn, hoặc Chưa tốt (còn lệch) để bộ não tự hiệu chỉnh ±1–2° và không dùng lại nội suy cũ.",
   );
   $("reviewInfo").textContent = infoLines.join("\n");
+  if (hasPhoto) {
+    api("train-tay/history/" + encodeURIComponent(rev.attempt_id) + "/alignment")
+      .then((result) => {
+        if (activeReviewId === rev.attempt_id)
+          $("reviewInfo").textContent = [result.message, ...infoLines].join("\n");
+      })
+      .catch(() => {}); // Reviewing the photo remains available offline.
+  }
   for (let i = 0; i < 4; i++) $("rd" + i).value = "0";
   $("reviewNote").value = "";
   $("reviewExtras").open = false;
@@ -189,10 +203,13 @@ function render() {
   $("action").textContent = pending ? "Đang xử lý…" : active ? "Dừng Auto" : "Bật Auto";
   $("actionIcon").setAttribute("d", active ? "M3 3H17V17H3Z" : "M4 2 L18 10 4 18Z");
   camera.disabled = pending || !!active;
+  if (!active && !submittingReview && $("reviewFeedback").textContent.includes("chạy")) {
+    $("reviewFeedback").hidden = true;
+  }
   $("reason").textContent = commandError || reason;
   $("notice").hidden = !commandError && (!!active || !reason);
   $("setupLink").hidden = !d || !!commandError;
-  const blocked = reason.startsWith("IR đang bị chắn");
+  const blocked = reason.startsWith("IR đang bị chắn") || reason.includes("kẹp mở");
   $("setupLink").textContent = blocked
     ? "Xem điểm gắp →"
     : cam?.active
@@ -206,13 +223,17 @@ function render() {
       ? "Mất kết nối"
       : awaiting
         ? "Chờ đánh giá lần gắp"
-        : active && d.consecutive_misses > 0
-          ? `Gắp hụt (${d.consecutive_misses}/3) · Đang gắp lại`
-          : active
-            ? "Auto đang chạy"
-            : reason
-              ? "Chưa sẵn sàng"
-              : "Sẵn sàng",
+        : active && d.pick_state === "locating"
+          ? "Đang xác định vị trí gắp"
+          : active && d.pick_state === "picking"
+            ? "Đang gắp và kiểm tra"
+            : active && d.pick_state === "waiting"
+              ? "Chờ kiện tiếp theo"
+              : active
+                ? "Auto đang chạy"
+                : reason
+                  ? "Chưa sẵn sàng"
+                  : "Sẵn sàng",
     awaiting ? "warn" : active ? "ok" : reason ? "warn" : "",
   );
   renderReviewGate(d);
@@ -232,7 +253,7 @@ function render() {
   $("counter").textContent = d.scan_count + " mã · " + d.pick_count + " chu trình";
   $("message").textContent = active
     ? d.message
-    : d.fault || config?.description || "QR tự đọc khi camera có hình.";
+    : d.fault || config?.message || config?.description || "QR tự đọc khi camera có hình.";
   boxes(d);
   logs(d.events);
 }
@@ -311,6 +332,7 @@ async function submitReview(rating) {
         : null;
     const note = $("reviewNote").value.trim();
     const res = await api("line/review-continue", "POST", {
+      attempt_id: activeReviewId,
       rating,
       delta: delta && delta.some(Boolean) ? delta : null,
       note,

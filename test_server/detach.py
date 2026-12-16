@@ -457,8 +457,8 @@ class ParcelTracker:
                     needs_decode = False
                 elif rec.binding_state in {"locked", "failed"}:
                     needs_decode = False
-                elif obj.get("partial"):
-                    # Do not burn decode attempts while the parcel is still clipped at the frame edge.
+                elif obj.get("partial") and not obj.get("read_edge_label"):
+                    # Skip clipped arrivals, except when the line camera can check the HD label.
                     needs_decode = False
                 else:
                     needs_decode = rec.decode_attempts < req_attempts and rec.confirm_count < req_confirm
@@ -632,7 +632,10 @@ def analyze_detach_frame(
     )
     parcels = [p for p in parcels if p.get("confidence", 1.) >= min_confidence]
     if line_scan:
-        parcels = [p for p in parcels if not belt_glare(image, p["bbox"])]
+        parcels = [p for p in parcels if not belt_glare(image, p["bbox"], weak_detection=p.get("confidence", 1) < .80)]
+        for parcel in parcels:
+            if parcel.get("partial") and detail and parcel["bbox"][1] <= 6:
+                parcel["read_edge_label"] = True
     # Lightweight box-only QR/barcode detection so live QR overlay stays active even after locking!
     live_boxes = [] if line_scan else _detect_live_code_boxes(image)
     per_parcel_live_boxes, unmatched_live_boxes = _assign_live_code_boxes(live_boxes, parcels)

@@ -39,7 +39,41 @@ let streak = [],
   observed = null,
   checking = false,
   viewBlocked = true;
-let trial = null;
+let trial = null, edge = null;
+function selectEdge(side) {
+  if (trial || busy) return;
+  edge = side;
+  streak = [];
+  buttons();
+  draw();
+}
+$("topEdge").onclick = () => selectEdge("top");
+$("bottomEdge").onclick = () => selectEdge("bottom");
+$("freeEdge").onclick = () => selectEdge(null);
+function edgeRadius() {
+  return map.edge_radii?.[edge] ?? map.edge_radius;
+}
+function edgeGuide() {
+  for (const [mode, id, label] of [["top","topEdge","Dạy mép trên"], ["bottom","bottomEdge","Dạy mép dưới"], [null,"freeEdge","Tự chọn"]]) {
+    const el = $(id);
+    el.disabled = busy || !!trial || (!!mode && !map.edge_guides);
+    el.setAttribute("aria-pressed", String(mode === edge));
+    el.textContent = label + (mode && map.points.some(p => p.trial?.edge === mode) ? " ✓" : "");
+  }
+  const guide = $("edgeGuide"), goal = map.edge_guides?.[edge];
+  guide.hidden = !goal || !!trial;
+  if (guide.hidden) return true;
+  const offset = observed && goal.map((x,i) => Math.round(x-observed[i]));
+  const inside = offset && Math.hypot(...offset) <= edgeRadius();
+  const directions = offset && [offset[0] ? (offset[0]>0?"phải ":"trái ")+Math.abs(offset[0])+" px" : "",
+                                 offset[1] ? (offset[1]>0?"xuống ":"lên ")+Math.abs(offset[1])+" px" : ""].filter(Boolean).join(", ");
+  guide.textContent = "Đích (" + goal.join(", ") + ") · " +
+    (!ready ? "Dừng Auto và băng trước khi dạy." : !observed ? "Đặt trụ vào vòng xanh, để lộ thân và đáy." :
+      !inside ? "Dịch trụ trên ảnh " + directions + "." :
+      streak.length < 3 ? "Giữ trụ đứng yên · " + streak.length + "/3 ảnh." : "Tâm ổn định. Bấm Ghi tâm trụ.") +
+      (edge === "top" ? " Khi chạy Auto, mã QR phải đọc được." : "");
+  return inside && streak.length === 3;
+}
 const trialIntro = $("trialHelp").textContent;
 let liveMatrix = null;
 function alignStream() {
@@ -140,7 +174,8 @@ async function checkView() {
     query = scope().toString();
   checking = true;
   try {
-    const result = await api("/api/teach/check?" + query, "GET", undefined, AbortSignal.timeout(3500));
+    const trialQuery = trial ? "&trial_id=" + encodeURIComponent(trial.id) : "";
+    const result = await api("/api/teach/check?" + query + trialQuery, "GET", undefined, AbortSignal.timeout(3500));
     if (v !== version || query !== scope().toString()) return;
     const { view, object: o, timestamp } = result;
     if (view.state === "blocked") await reportTags(view, query, v);
@@ -155,7 +190,7 @@ async function checkView() {
     $("viewState").className = view.state === "ok" ? "ok" : "dim";
     observed = o?.center_px || null;
     let message = o?.message || "";
-    if ((o?.auto_method || o?.close) && ready) {
+    if (observed && (edge || o?.auto_method || o?.close) && ready) {
       const last = streak.at(-1);
       if (
         last &&
@@ -173,9 +208,12 @@ async function checkView() {
       const label = index < 0 ? "mẫu gần nhất" : "mẫu #" + (index + 1);
       message =
         "Tâm (" + observed.map(Math.round).join(", ") + ") · cách " + label + " " + o.offset + " px. ";
+      if (o.untrained) message = "Tâm (" + observed.map(Math.round).join(", ") + ") · Chưa có mẫu gắp. ";
       if (!ready) message += "Chờ ESP32 và băng dừng.";
+      else if (o.untrained) message += edge ? "Xem hướng dẫn đặt trụ ở mép đã chọn." : "Có thể ghi tâm đầu tiên.";
       else if (o.auto_error) message = o.auto_error;
       else if (o.auto_method === "verified_history") message += "Auto ưu tiên góc đã gắp thành công gần tâm này.";
+      else if (o.auto_method === "edge_taught") message += "Dùng cặp góc đã dạy tại mép này.";
       else if (o.auto_method === "affine") message += "Auto tự ước tính góc gắp tại chỗ từ các mẫu đã dạy.";
       else if (o.auto_method === "nearest_snap") message += "Auto dùng góc đã thử tại " + label + ".";
       else if (o.auto_method) message += "Trong vùng Auto · " + (streak.length === 3 ? "Tâm ổn định." : "Đang kiểm tra…");
@@ -228,12 +266,16 @@ function buttons() {
   poseEditor.update(serial, ready && !frame, busy, !!frame);
   $("newRef").disabled = busy || !ready || !!frame;
   $("trialPanel").hidden = $("group").value.trim() !== "Mặc định" || !!frame;
-  $("trial").disabled = busy || !ready || viewBlocked;
+  const verified = edgeGuide();
+  $("trial").disabled = busy || !ready || viewBlocked || (!trial && !verified);
   $("cancelTrial").hidden = !trial;
-  $("trial").textContent = !trial ? "Dạy Auto · Ghi tâm trụ" : trial.grip ? "Ghi góc nâng và lưu" : "Ghi góc gắp";
+  $("retakeOpen").hidden = !trial?.open || !!trial.grip;
+  $("retakeOpen").disabled = $("trial").disabled;
+  $("trial").textContent = !trial ? "Dạy Auto · Ghi tâm trụ" : trial.grip ? "Ghi góc nâng và lưu" : trial.open ? "Ghi góc gắp" : "Ghi kẹp mở";
   $("trialHelp").textContent = !trial ? trialIntro : "Tâm (" + trial.center_px.join(", ") + "). " +
     (trial.grip ? "Nâng thẳng vật lên, giữ S0, S4 và S5. Chỉ lưu khi đã nâng thành công."
-                : "Nhích tay để gắp trụ tại chỗ. Giữ S4 = 90°, đóng S5 tới 96° rồi ghi góc gắp.");
+                : trial.open ? "Giữ nguyên S0–S4, đóng S5 tới 96° rồi ghi góc gắp."
+                : "Hạ tay tới điểm gắp. Giữ S4 = 90°, S5 = 63° rồi ghi kẹp mở trước khi đóng.");
   $("capture").disabled = busy || !ready || viewBlocked || !!trial;
   $("preview").disabled = busy || viewBlocked || !!trial;
   $("back").disabled = busy || !frame;
@@ -416,6 +458,22 @@ function draw() {
     ctx.textAlign = "center";
     ctx.fillText(i + 1, lx, ly + 4);
   });
+  if (edge && map.edge_guides && !frame && !trial && $("group").value.trim() === "Mặc định") {
+    const [x,y] = map.edge_guides[edge];
+    ctx.save();
+    ctx.strokeStyle = "#4effc0";
+    ctx.fillStyle = "#26dea835";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(x,y,edgeRadius(),0,Math.PI*2);
+    ctx.fill(); ctx.stroke();
+    ctx.fillStyle = "#07201f";
+    ctx.fillRect(x+20,y-12,105,24);
+    ctx.fillStyle = "#70ffda";
+    ctx.font = "bold 14px system-ui";
+    ctx.fillText(edge === "top" ? "MÉP TRÊN" : "MÉP DƯỚI",x+28,y+5);
+    ctx.restore();
+  }
   if (trial) target(ctx, trial.center_px);
   else if (point) target(ctx, point);
   else if (!frame && observed) target(ctx, observed);
@@ -606,21 +664,37 @@ $("cancelTrial").onclick = () => {
   draw();
   note("Đã hủy mẫu đang dạy.");
 };
+$("retakeOpen").onclick = () => run(async () => {
+  const result = await api("/api/teach/trial/" + trial.id + "/open?" + scope(), "POST");
+  trial.open = result.pose;
+  note("Đã ghi lại. " + result.message);
+});
 $("trial").onclick = () => run(async () => {
   if (!trial) {
-    trial = await api("/api/teach/trial/start?" + scope(), "POST");
+    const query = scope();
+    if (edge) query.set("edge", edge);
+    trial = await api("/api/teach/trial/start?" + query, "POST");
     $("jog").open = true;
     note("Đã ghi tâm trước khi gắp. Không di chuyển vật hoặc băng chuyền.");
   } else {
-    const stage = trial.grip ? "lift" : "grip";
+    const stage = trial.grip ? "lift" : trial.open ? "grip" : "open";
     if (stage === "lift" && !confirm("Trụ đã được nâng khỏi băng và đường gắp thông thoáng? Lưu mẫu cho Auto?")) return;
     const result = await api("/api/teach/trial/" + trial.id + "/" + stage + "?" + scope(), "POST");
-    if (stage === "grip") {
+    if (stage === "open") {
+      trial.open = result.pose;
+      note(result.message + " Giữ nguyên tư thế tay và chỉ đóng kẹp.");
+    } else if (stage === "grip") {
       trial.grip = result.pose;
       note("Đã ghi góc gắp " + result.pose.join("°, ") + "°. Bây giờ nâng vật.");
     } else {
+      const savedEdge = trial.edge;
       trial = null;
+      streak = [];
       await refresh();
+      if (savedEdge) {
+        const next = savedEdge === "top" ? "bottom" : "top";
+        edge = map.points.some(p => p.trial?.edge === next) ? null : next;
+      }
       note("Đã lưu cả góc gắp và góc nâng. Kiểm tra vùng xanh trước khi bật Auto.");
     }
   }
@@ -658,6 +732,7 @@ $("stop").onclick = async () => {
   }
 };
 function reset() {
+  edge = null;
   if (!$("group").value.trim()) $("group").value = "Mặc định";
   blockView("Đang kiểm tra khung camera…");
   map = { points: [], triangles: [] };

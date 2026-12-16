@@ -130,3 +130,45 @@ def test_shipment_qr_and_barcode_share_details_and_use_recipient_province(monkey
     unknown = parse_parcel_payload('{"id":"BAC-007","zone":"BAC","recipient":{"province":"Chưa xác định"}}')
     assert unknown.zone == "ERROR"
     assert parse_parcel_payload("260999", "CODE128").shipment_details() == {}
+
+
+def test_refresh_cameras_prioritizes_usb_and_continuity(monkeypatch):
+    sample = [
+        {"uid": "mac", "is_usb": False, "is_continuity": False},
+        {"uid": "iphone", "is_usb": False, "is_continuity": True},
+        {"uid": "usb", "is_usb": True, "is_continuity": False},
+    ]
+    monkeypatch.setattr(server.subprocess, "check_output", lambda *a, **k: json.dumps(sample).encode())
+    response = TestClient(server.app).post("/api/cam/refresh")
+    assert response.status_code == 200
+    assert [c["uid"] for c in response.json()["available_cameras"]] == ["usb", "iphone", "mac"]
+
+
+def test_iphone_side_view_waits_for_one_phone_and_idle_robot(monkeypatch):
+    monkeypatch.setattr(server, "WAIT_FOR_IPHONE", True)
+    camera = server.DualCameraManager()
+    camera.uids = ["usb", ""]
+    monkeypatch.setattr(server, "dual_cam", camera)
+    started = []
+    monkeypatch.setattr(camera, "start", lambda **kwargs: started.append(kwargs))
+    webcam = {"uid": "usb", "is_usb": True}
+    mac = {"uid": "mac"}
+    phone = {"uid": "iphone", "is_continuity": True, "name": "iPhone", "model": "iOS"}
+    assert server.startup_cameras([mac, phone, webcam], []) == [webcam]
+    assert server.startup_cameras([mac, phone], []) == []
+    monkeypatch.setattr(server.serial_mgr, "belt_state", "RUNNING")
+    monkeypatch.setattr(server.serial_mgr, "belt_rpm", 0)
+    server.attach_side_camera([phone])
+    monkeypatch.setattr(server.serial_mgr, "belt_state", "STOPPED")
+    server.attach_side_camera([mac, webcam])
+    server.attach_side_camera([dict(phone, connected=False)])
+    server.attach_side_camera([phone, dict(phone, uid="other")])
+    monkeypatch.setattr(server.serial_mgr, "arm_busy", True)
+    server.attach_side_camera([phone])
+    assert not started
+    monkeypatch.setattr(server.serial_mgr, "arm_busy", False)
+    server.attach_side_camera([mac, phone, webcam])
+    assert started == [{"uid1": "iphone"}]
+    assert TestClient(server.app).post("/api/cam/1/select", json={"uid": ""}).status_code == 200
+    server.attach_side_camera([phone])
+    assert started == [{"uid1": "iphone"}, {"uid1": ""}]

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>vn.bdu.httm.camera</string>
+    <key>NSCameraUseContinuityCameraDeviceTypeKey</key>
+    <true/>
+    <key>NSCameraUsageDescription</key>
+    <string>Dùng camera băng chuyền và camera góc ngang để dạy tay gắp.</string>
+</dict>
+</plist>

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 
 import cv2
 import numpy as np
@@ -11,6 +12,16 @@ MARKER_IDS = (0, 1, 2, 3)  # clockwise from top left
 MAX_RAIL_SHIFT = 32
 MAX_TAG_SHIFT = 85
 MAX_ERROR = 2.0
+
+
+def same_camera_model(uid, saved):
+    """AVFoundation encodes USB location followed by the vendor and product IDs.
+    Matching a model only selects a candidate. Every frame still needs registration.
+    """
+    if uid == saved:
+        return True
+    return bool(all(re.fullmatch(r"0x[0-9a-fA-F]{9,16}", value or "") for value in (uid, saved))
+                and uid[-8:].lower() == saved[-8:].lower())
 
 
 def project(matrix, points):
@@ -104,25 +115,39 @@ def rail_matches(ref, gray, marks, radius):
     return np.float64(observed)
 
 
-def align_rails(ref, gray, marks):
-    """Refine rotation by rematching once after the initial similarity fit."""
+def align_rails(ref, gray, marks, *, limit=MAX_RAIL_SHIFT):
+    """Re-measure the anchors on the original image after each refinement."""
     expected = np.float64(marks)
     matrix = np.eye(3)
-    for radius in (36, 6):
-        warped = gray if radius == 36 else cv2.warpPerspective(gray, matrix, gray.shape[::-1])
+    # A bright roller can shift a correlation peak after the first warp.
+    # Re-fit only small residuals, always rechecking all four anchors.
+    for iteration in range(5 if len(marks) == 4 else 3):
+        radius = limit + 4 if iteration == 0 else 6
+        warped = gray if radius != 6 else cv2.warpPerspective(gray, matrix, gray.shape[::-1])
         observed = rail_matches(ref, warped, marks, radius)
-        fit, inliers = cv2.estimateAffinePartial2D(observed, expected, method=cv2.RANSAC,
-                                                  ransacReprojThreshold=2.5)
-        if fit is None or inliers.sum() < 4:
-            raise ValueError("Các mốc tự nhiên không khớp nhau.")
+        if iteration >= 2:
+            error = float(np.max(np.linalg.norm(observed - expected, axis=1)))
+            if error <= MAX_ERROR:
+                return matrix, error
+            if len(marks) != 4 or error > 3 or iteration == 4:
+                raise ValueError("Sai số sau hiệu chỉnh mốc tự nhiên vượt 2 px.")
+        if len(marks) == 4:
+            # Fit all four fixed anchors. RANSAC can discard one even when
+            # the least-squares residuals of all four are below two pixels.
+            x, y = observed.T
+            design = np.zeros((8, 4))
+            design[::2] = np.column_stack((x, -y, np.ones(4), np.zeros(4)))
+            design[1::2] = np.column_stack((y, x, np.zeros(4), np.ones(4)))
+            a, b, tx, ty = np.linalg.lstsq(design, expected.ravel(), rcond=None)[0]
+            fit = np.array([[a, -b, tx], [b, a, ty]])
+        else:
+            fit, inliers = cv2.estimateAffinePartial2D(observed, expected, method=cv2.RANSAC,
+                                                      ransacReprojThreshold=2.5)
+            if fit is None or inliers.sum() < 4:
+                raise ValueError("Các mốc tự nhiên không khớp nhau.")
         matrix = np.vstack((fit, [0., 0., 1.])) @ matrix
-        validate(matrix, gray.shape, MAX_RAIL_SHIFT)
-    corrected = cv2.warpPerspective(gray, matrix, gray.shape[::-1])
-    residual = rail_matches(ref, corrected, marks, 6) - expected
-    error = float(np.max(np.linalg.norm(residual, axis=1)))
-    if error > MAX_ERROR:
-        raise ValueError("Sai số sau hiệu chỉnh mốc tự nhiên vượt 2 px.")
-    return matrix, error
+        validate(matrix, gray.shape, limit)
+    raise ValueError("Không hội tụ khi khớp mốc khung băng.")
 
 
 def align_tags(current, saved, shape):
@@ -135,10 +160,62 @@ def align_tags(current, saved, shape):
     return matrix, error
 
 
+def belt_edges(image):
+    """Measure the green deck on both sides, clear of the parcel and the end roller."""
+    mask = cv2.inRange(cv2.cvtColor(image, cv2.COLOR_BGR2HSV), (45, 30, 20), (100, 255, 255))
+    # Reject isolated reflections and narrow green streaks on the frame.
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((9, 5), np.uint8))
+    strips = mask > 0
+    top = strips.argmax(axis=0)
+    bottom = len(mask)-1-strips[::-1].argmax(axis=0)
+    # Empty columns also have argmax == 0. Never count them as edges.
+    valid = (strips.sum(axis=0) > 90) & (top > 10) & (bottom < len(mask)-10)
+    return np.where(valid, [top, bottom], np.nan)
+
+
+def align_deck(reference, image, marks):
+    # The fifth patch includes a loose cable above the conveyor. Replace it
+    # with independent measurements of both edges across the width of the belt.
+    if image.shape[:2] != (480, 640) or len(marks) != 5:
+        raise ValueError("Không đủ mốc cố định trên khung băng.")
+    matrix, error = align_rails(cv2.cvtColor(reference, cv2.COLOR_BGR2GRAY),
+                                cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), marks[:4],
+                                limit=MAX_TAG_SHIFT)
+    aligned = cv2.warpPerspective(image, matrix, (640, 480))
+    old, new = belt_edges(reference), belt_edges(aligned)
+    # Specular glare often hides the lower left edge. The roller and
+    # two lower frame anchors already constrain that side of the fit.
+    for edge, start, end in ((0, 100, 205), (0, 440, 565), (1, 440, 565)):
+        delta = np.abs(old[edge, start:end] - new[edge, start:end])
+        if np.mean(delta <= 5) < .65:
+            raise ValueError("Hai mép băng không khớp khung chuẩn.")
+    return matrix, error
+
+
+def lift_view(reference, image, initial):
+    """Observation only. During lifting the gripper can obscure a green edge.
+    Re-measure all four fixed anchors and require agreement with the pre-grasp
+    registration. Never derive a new target or confirm a successful pick from this fallback.
+    """
+    if initial.get("method") != "deck" or initial.get("registered") or initial.get("ids"):
+        return None
+    try:
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        ref = cv2.imdecode(np.frombuffer(reference["jpeg"], np.uint8), cv2.IMREAD_GRAYSCALE)
+        matrix, error = align_rails(ref, gray, json.loads(reference["marks"])[:4], limit=MAX_TAG_SHIFT)
+        grid = probes(gray.shape)
+        delta = project(matrix, grid) - project(np.asarray(initial["matrix"]), grid)
+        if np.linalg.norm(delta, axis=1).max() > MAX_ERROR:
+            return None
+        return dict(state="ok", matrix=matrix, drift=validate(matrix, gray.shape, MAX_TAG_SHIFT), error=error)
+    except (ValueError, cv2.error, np.linalg.LinAlgError):
+        return None
+
+
 def check_view(reference, uid, image):
     if reference is None:
         return {"state": "unset", "message": "Bộ mẫu chưa có khung chuẩn."}
-    if image is None or uid != reference["camera"] or image.shape[1::-1] != (reference["width"], reference["height"]):
+    if image is None or not same_camera_model(uid, reference["camera"]) or image.shape[1::-1] != (reference["width"], reference["height"]):
         return {"state": "blocked", "message": "Sai camera hoặc độ phân giải so với khung chuẩn."}
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     ref = cv2.imdecode(np.frombuffer(reference["jpeg"], np.uint8), cv2.IMREAD_GRAYSCALE)
@@ -164,15 +241,23 @@ def check_view(reference, uid, image):
                 if np.max(np.linalg.norm(project(matrix, grid)-project(rail_matrix, grid), axis=1)) > 5:
                     raise ValueError("Mã và khung băng không đồng nhất. Kiểm tra vị trí các mã.")
         else:
-            matrix, error = align_rails(ref, gray, marks)
-            method, label = "rails", "5 mốc tự nhiên"
+            try:
+                matrix, error = align_rails(ref, gray, marks)
+                method, label = "rails", "5 mốc tự nhiên"
+            except ValueError:
+                color = cv2.imdecode(np.frombuffer(reference["jpeg"], np.uint8), cv2.IMREAD_COLOR)
+                try:
+                    matrix, error = align_deck(color, image, marks)
+                except ValueError as exc:
+                    raise ValueError("Chưa khớp khung băng. Giữ rõ con lăn trái, thanh dưới và hai mép xanh.") from exc
+                method, label = "deck", "Khung và hai mép băng"
             if registered:
                 for i, box in found.items():
                     if np.linalg.norm(project(matrix, box)-saved[i], axis=1).max() > 3:
                         raise ValueError("Mã còn thấy không khớp với khung băng.")
             elif len(found) == 4:
                 info["candidate"] = project(matrix, ordered_boxes(found, gray.shape)).tolist()
-        drift = validate(matrix, gray.shape, MAX_TAG_SHIFT if method == "aruco" else MAX_RAIL_SHIFT)
+        drift = validate(matrix, gray.shape, MAX_RAIL_SHIFT if method == "rails" else MAX_TAG_SHIFT)
         return dict(**info, state="ok", method=method, drift=round(drift, 2),
                     error=round(error, 2), matrix=matrix.tolist(),
                     message=f"{label} · bù {drift:.1f} px · sai số mốc {error:.1f} px")

@@ -367,7 +367,7 @@ class BeltVision:
         return target
 
 
-def belt_glare(image, bbox):
+def belt_glare(image, bbox, *, weak_detection=False):
     """Reject reflections consisting almost entirely of green belt and clipped highlights."""
     x1,y1,x2,y2 = bbox
     crop = image[y1:y2,x1:x2]
@@ -376,8 +376,22 @@ def belt_glare(image, bbox):
     h,s,v = cv2.split(cv2.cvtColor(crop,cv2.COLOR_BGR2HSV))
     belt = (h >= 70) & (h <= 105) & (s >= 34) & (v >= 70)
     light = (v >= 215) & (s < 55)
-    return (belt.mean() > .54 and light.mean() > .10 and (belt | light).mean() > .935
-            and (v < 90).mean() < .01)
+    if (belt.mean() > .54 and light.mean() > .10 and (belt | light).mean() > .935
+            and (v < 90).mean() < .01):
+        return True
+    # Tight boxes around a saturated reflection contain less surrounding
+    # green than a loose box. Require almost pure belt/light and no dark print.
+    if (belt.mean() > .25 and light.mean() > .50 and (belt | light).mean() > .97
+            and (v < 90).mean() < .003 and (v < 65).mean() < .0005):
+        return True
+    # A weak, rotated reflection box may include part of the rail or the
+    # neighbouring parcel at its rim. Require a bright, texture-free core.
+    if not weak_detection or min(v.shape) < 60 or belt.mean() < .40 or (v < 70).mean() > .005:
+        return False
+    dy, dx = (n // 5 for n in v.shape)
+    core = np.s_[dy:-dy, dx:-dx]
+    return bool(light[core].mean() > .45 and (belt | light)[core].mean() > .96
+                and (v[core] < 100).mean() < .002 and (belt | light).mean() > .87)
 
 
 class ParcelOBBLocator:
@@ -473,7 +487,7 @@ class ParcelOBBLocator:
                 continue
             x1, y1 = int(np.floor(pts[:, 0].min())), int(np.floor(pts[:, 1].min()))
             x2, y2 = int(np.ceil(pts[:, 0].max())), int(np.ceil(pts[:, 1].max()))
-            if reject_glare and belt_glare(image, (x1,y1,x2,y2)):
+            if reject_glare and belt_glare(image, (x1,y1,x2,y2), weak_detection=score < .80):
                 continue
             margin = 6
             is_partial = x1 <= margin or y1 <= margin or x2 >= w - margin or y2 >= h - margin

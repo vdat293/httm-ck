@@ -52,7 +52,9 @@ class BatchScan:
         self.objects = []
         self.seen = {k: t for k, t in self.seen.items() if ts-t < 4}
         for parcel in result["objects"]:
-            if parcel.get("partial"):
+            if parcel.get("partial") and parcel.get("binding_state") != "locked":
+                self.objects.append(dict(obb=parcel.get("obb"), state="partial",
+                                         label="Đã thấy vật sát mép · Cần thấy đủ QR"))
                 continue
             state = parcel["binding_state"]
             code = parcel.get("tracking_code")

@@ -47,6 +47,17 @@ def normalize_delta(delta) -> list[int] | None:
     return clean if any(clean) else None
 
 
+def superseded(approved, reviews):
+    """A later miss at the same grip/lift pair also invalidates an old approval."""
+    return any(
+        ((r["rating"] in ("bad", "needs_tune")) or (not r["rating"] and r["feedback"] == -1))
+        and (r["reviewed_at"] or r["at"]) > (approved["reviewed_at"] or approved["at"])
+        and r["pose"] == approved["pose"] and r["above_pose"] == approved["above_pose"]
+        and math.dist((r["x"], r["y"]), (approved["x"], approved["y"])) <= MAX_OFFSET
+        for r in reviews
+    )
+
+
 class PickHistory:
     def __init__(self, store):
         self.store = store
@@ -96,14 +107,15 @@ class PickHistory:
         detail = dict(**trial.prediction, zone=trial.zone, message=message,
                       alignment=trial.alignment, measured_center=trial.measured_center,
                       checks={k: v for k, v in trial.status().items() if isinstance(v, bool)},
-                      photo_stage=photo_stage, photos=sorted(photos.keys()),
+                      capture_mode="preclose", photo_stage=photo_stage, photos=sorted(photos.keys()),
+                      visual_checks=trial.visual.trace if getattr(trial, "visual", None) else [],
                       finished_at=None if outcome == "pending" else time.time())
         with self.store.connection(timeout=.05) as db:
             db.execute("""INSERT INTO pick_attempts VALUES (?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(id) DO UPDATE SET outcome=excluded.outcome,
                 feedback=excluded.feedback, detail=excluded.detail
                 WHERE pick_attempts.outcome='pending'""",
-                (trial.key, trial.vision.setup.camera_uid, trial.vision.ref["group_name"],
+                (trial.key, trial.vision.ref["camera"], trial.vision.ref["group_name"],
                  trial.stamp, *trial.center, outcome, feedback, json.dumps(detail, ensure_ascii=False)))
             if outcome != "pending" and photos:
                 for kind, (captured_at, jpeg) in photos.items():
@@ -120,6 +132,10 @@ class PickHistory:
             if row:
                 return row["jpeg"]
             if kind == "confirm":
+                # A missing pre-close photo must never look like a valid one.
+                detail = db.execute("SELECT detail FROM pick_attempts WHERE id=?", (attempt_id,)).fetchone()
+                if detail and json.loads(detail[0]).get("capture_mode") == "preclose":
+                    return None
                 for fallback in ("before", "after"):
                     row = db.execute(
                         "SELECT jpeg FROM pick_attempt_photos WHERE attempt_id=? AND kind=?",
@@ -177,7 +193,7 @@ class PickHistory:
             )]
             has_sample = bool(db.execute("SELECT 1 FROM samples WHERE id=?", (attempt_id,)).fetchone())
         detail = json.loads(row["detail"])
-        if has_sample and "confirm" not in kinds:
+        if has_sample and "confirm" not in kinds and detail.get("capture_mode") != "preclose":
             kinds = ["confirm", *kinds]
         review = None
         if row["rating"]:
@@ -230,7 +246,7 @@ class PickHistory:
         for r in shown:
             detail = json.loads(r["detail"])
             kinds = list(photo_map.get(r["id"], []))
-            if r["id"] in sample_photos and "confirm" not in kinds:
+            if r["id"] in sample_photos and "confirm" not in kinds and detail.get("capture_mode") != "preclose":
                 kinds = ["confirm", *kinds]
             review = None
             if r["rating"]:
@@ -295,7 +311,8 @@ class PickHistory:
                 continue
             items.append(dict(
                 id=r["id"], x=r["x"], y=r["y"], at=r["at"],
-                outcome=r["outcome"], feedback=r["feedback"],
+                outcome=r["outcome"], feedback=r["feedback"], method=detail.get("method"),
+                photo_stage=detail.get("photo_stage"),
                 pose=pose, above_pose=above,
                 base_pose=detail.get("base_pose"),
                 base_above_pose=detail.get("base_above_pose"),
@@ -331,7 +348,7 @@ class PickHistory:
         for r in rows:
             detail = json.loads(r["detail"])
             kinds = list(photo_map.get(r["id"], []))
-            if r["id"] in sample_photos and "confirm" not in kinds:
+            if r["id"] in sample_photos and "confirm" not in kinds and detail.get("capture_mode") != "preclose":
                 kinds = ["confirm", *kinds]
             review = None
             if r["rating"]:
@@ -412,15 +429,7 @@ class PickHistory:
             if r["rating"] != "good":
                 continue
             pair = tuple(r["pose"] + r["above_pose"])
-            # Ensure no newer review on this exact pose invalidated it.
-            newer_bad = any(
-                other["rating"] in ("needs_tune", "bad")
-                and math.dist((other["x"], other["y"]), (r["x"], r["y"])) <= MAX_OFFSET
-                and tuple(other["pose"] + other["above_pose"]) == pair
-                and (other["reviewed_at"] or 0) > (r["reviewed_at"] or 0)
-                for other in reviews
-            )
-            if newer_bad:
+            if superseded(r, reviews):
                 continue
             key = (r["x"], r["y"], pair)
             if key in seen_override:
@@ -644,11 +653,15 @@ def apply_review_adjustment(result, center, points, reviews):
             continue
         entry = latest_entry[pair]
         dist = math.dist((entry["x"], entry["y"]), center)
-        approved_candidates.append((dist <= MAX_OFFSET / 2, entry["reviewed_at"] or entry["at"], -dist, pair, entry))
+        # A successful nearby grasp can still push a cylinder when copied
+        # across the belt. Keep a different pose within detection jitter.
+        if (pair != base_pair and dist > 3) or superseded(entry, reviews):
+            continue
+        approved_candidates.append((-dist, entry["reviewed_at"] or entry["at"], pair, entry))
 
     if approved_candidates:
         approved_candidates.sort(reverse=True)
-        _, _, _, best_pair, entry = approved_candidates[0]
+        _, _, best_pair, entry = approved_candidates[0]
         if best_pair == base_pair:
             return {**result, "review_status": "approved", "review_source": entry["id"]}
         grip, lift = list(best_pair[:6]), list(best_pair[6:])
@@ -676,15 +689,8 @@ def apply_review_adjustment(result, center, points, reviews):
             seen_exp = set()
             for r in regional:
                 pair = tuple(r["pose"] + r["above_pose"])
-                # Ignore any experience invalidated by a newer needs_tune/bad review on the same pose nearby.
-                invalidated = any(
-                    other["rating"] in ("needs_tune", "bad")
-                    and math.dist((other["x"], other["y"]), (r["x"], r["y"])) <= MAX_OFFSET
-                    and tuple(other["pose"] + other["above_pose"]) == pair
-                    and (other["reviewed_at"] or 0) > (r["reviewed_at"] or 0)
-                    for other in reviews
-                )
-                if invalidated:
+                # Copying a nearby approved pair is not a measured angle correction.
+                if r.get("method") in {"human_approved", "visual_corrected"} or superseded(r, reviews):
                     continue
                 exp_key = (r["x"], r["y"], pair)
                 if exp_key in seen_exp:
