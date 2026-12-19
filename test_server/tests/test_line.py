@@ -11,7 +11,7 @@ from test_server import batch_scan, server
 from test_server.batch_scan import BatchScan
 
 
-def test_main_console_and_incomplete_motion_do_not_move(monkeypatch, tmp_path):
+def test_main_console_and_incomplete_motion_do_not_move(monkeypatch, tmp_path, station_web):
     uart = server.SerialManager()
     uart.connected = True
     uart.protocol = 2
@@ -23,11 +23,11 @@ def test_main_console_and_incomplete_motion_do_not_move(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "PICK_SAMPLE_DB", tmp_path/"test.sqlite3")
     monkeypatch.setattr(server, "PICK_SETUP_FILE", tmp_path/"empty.json")
     monkeypatch.setattr(server, "BELT_BACKGROUND_FILE", tmp_path/"background.json")
-    client = TestClient(server.app)
+    client = TestClient(server._station)
     main = client.get("/").text
     assert 'id="toggle"' in main and 'id="armHome"' not in main
     assert 'id="armHome"' in client.get("/console").text
-    assert client.get("/line.js").is_success
+    assert 'type="module"' in main
     assert not client.get("/api/line/readiness").json()["ready"]
     assert client.post("/api/line/start?mode=pick").status_code == 409
     assert client.post("/api/line/start?mode=bad").status_code == 422
@@ -44,7 +44,7 @@ def test_scan_continues_across_parcels_and_stops_on_camera_change(monkeypatch):
     def analyze(*args, **kwargs):
         code = next(codes, "B")
         return dict(frame_size=[100,80],objects=[dict(track_id=1,tracking_code=code,
-                    binding_state="locked", zone="NAM")])
+                    binding_state="locked", zone="NAM", shipment={"recipient_name": "Nguyễn An"})])
 
     monkeypatch.setattr(batch_scan, "analyze_detach_frame", analyze)
 
@@ -57,9 +57,10 @@ def test_scan_continues_across_parcels_and_stops_on_camera_change(monkeypatch):
                 break
             await asyncio.sleep(.03)
         assert scan.count == 2 and scan.active
+        assert scan.latest == {"tracking_code": "B", "zone": "NAM", "shipment": {"recipient_name": "Nguyễn An"}}
         camera[0] = "b"
         await asyncio.wait_for(scan.task, 1)
-        assert not scan.active and not scan.objects
+        assert not scan.active and not scan.objects and scan.latest is None
         assert len([entry for entry in log if entry.startswith("#")]) == 2
 
     asyncio.run(exercise())
@@ -305,7 +306,7 @@ def test_taught_one_cycle_previews_and_executes_once_without_belt(monkeypatch):
     monkeypatch.setattr(server, "read_zone", lambda *args:"NAM")
     move = AsyncMock()
     monkeypatch.setattr(server, "move_arm_smoothly", move)
-    client = TestClient(server.app)
+    client = TestClient(server._station)
     def cycle(dry):
         return client.post("/api/pick/test-cycle",json=dict(mode="taught", dry_run=dry))
     assert len(cycle(True).json()["steps"]) == 13

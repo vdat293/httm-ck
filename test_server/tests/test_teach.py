@@ -28,12 +28,13 @@ def rig(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "teach_frames", {})
     monkeypatch.setattr(server, "locate_parcel_smart", lambda *a, **kw: {"status": "empty"})
     monkeypatch.setattr(server.TaughtLine, "detect_aligned", staticmethod(lambda image: {"status": "empty"}))
-    return TestClient(server.app), uart, jpeg
+    return TestClient(server._station), uart, jpeg
 
 
-def test_teach_capture_and_interpolate_all_six_axes(rig):
+def test_teach_capture_and_interpolate_all_six_axes(rig, station_web):
     client, uart, jpeg = rig
-    assert client.get("/teach").is_success and client.get("/teach.js").is_success
+    page = client.get("/teach")
+    assert page.is_success and 'type="module"' in page.text
     for x, y, base in [(10, 10, 30), (210, 10, 50), (10, 210, 70)]:
         pose = [base + i for i in range(6)]
         uart.read_pose.return_value = pose

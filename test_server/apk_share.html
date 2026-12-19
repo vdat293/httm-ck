@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="vi">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Trạm phân loại · Cài đặt Android</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#eef5f5;color:#173442;font:16px/1.5 system-ui,sans-serif}
+main{max-width:890px;margin:auto;padding:24px 18px 40px}
+header{background:#153540;color:white}
+header div{max-width:890px;margin:auto;display:flex;align-items:center;gap:12px;padding:15px 18px;font-size:20px;font-weight:700}
+header img{border-radius:9px}
+h1,h2,p{margin:0}
+h1{font-size:clamp(25px,4vw,34px);letter-spacing:-.6px;line-height:1.2}
+h2{font-size:20px;margin:8px 0}
+p{margin-top:8px;color:#42606b}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(310px,100%),1fr));gap:18px;margin:20px 0}
+section{padding:22px;text-align:center;background:white;border:1px solid #d1e1e5;border-radius:21px}
+small{display:inline-block;font-weight:700;color:#116854;background:#def5eb;padding:5px 13px;border-radius:22px}
+.qr{display:block;width:min(100%,235px);height:auto;margin:0 auto;image-rendering:pixelated}
+a{display:block;background:#106858;color:white;font-weight:650;text-decoration:none;padding:14px;border-radius:12px;margin:19px 0 9px}
+code{display:block;overflow-wrap:anywhere;padding:10px 0;font-size:14px;user-select:all}
+footer{border-left:4px solid #c17b2b;padding:4px 14px;font-size:14px}
+footer p{margin:0}
+.phone{max-width:490px}
+</style>
+<header><div><img width="42" height="42" src="data:image/png;base64,$icon" alt="">Trạm phân loại</div></header>
+<main class="$mode">
+<h1>$title</h1>
+<p>Android 8.0 trở lên · $size MB · Liên kết tải hết hạn lúc <strong>$expiry</strong></p>
+<div class="grid">$cards</div>
+<footer>
+<strong>Chỉ tải qua Wi-Fi riêng đáng tin cậy</strong>
+<p>Trang tải dùng HTTP. Đối chiếu SHA-256 của tệp đã tải với mã trên máy trạm trước khi cài. Chỉ đăng nhập trong ứng dụng qua HTTPS.</p>
+<code>$digest</code>
+</footer>
+</main>
+</html>

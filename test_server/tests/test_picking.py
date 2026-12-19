@@ -57,7 +57,7 @@ def test_pick_preview_locates_light_top_and_only_uses_code_on_object(monkeypatch
     camera.last_frame_ts[0] = time.time()
     monkeypatch.setattr(server, "dual_cam", camera)
     monkeypatch.setattr(server, "PICK_SETUP_FILE", tmp_path / "pick_setup.json")
-    client = TestClient(server.app)
+    client = TestClient(server._station)
 
     assert client.post("/api/pick/setup", json=setup.model_dump(mode="json")).json() == {
         "ok": True, "motion_problem": None,
@@ -106,7 +106,7 @@ def test_background_capture_reuses_points_only_for_the_same_camera(monkeypatch, 
     monkeypatch.setattr(server, "dual_cam", camera)
     monkeypatch.setattr(server, "BELT_BACKGROUND_FILE", tmp_path / "belt_background.json")
     monkeypatch.setattr(server, "PICK_SETUP_FILE", tmp_path / "pick_setup.json")
-    client = TestClient(server.app)
+    client = TestClient(server._station)
 
     response = client.post("/api/pick/background", json={
         "camera_uid": "old-camera", "frame_size": [1920, 1080],
@@ -151,8 +151,15 @@ def test_detect_only_picks_fresh_stable_frames_and_estop_cancels(monkeypatch):
         commands = []
         encoded = jpeg(frame)
         frame_time = None
+
+        def record_motion(cmd):
+            # A one-second keepalive can arrive between the camera task and this assertion.
+            if cmd != "SORT:PING":
+                commands.append(cmd)
+            return True
+
         controller = PickController(
-            lambda cmd: commands.append(cmd) or True,
+            record_motion,
             lambda: True, lambda: setup.camera_uid,
             lambda: (encoded, time.time() if frame_time is None else frame_time),
         )
@@ -361,7 +368,7 @@ def test_dual_usb_cameras_keep_independent_backgrounds_and_pick_test_cycle(monke
     monkeypatch.setattr(server, "PICK_SETUP_FILE", tmp_path / "pick_setup.json")
     monkeypatch.setattr(server, "PICK_SAMPLE_DB", tmp_path / "pick_samples.sqlite3")
     monkeypatch.setattr(server, "sample_drafts", {})
-    client = TestClient(server.app)
+    client = TestClient(server._station)
 
     # Capture independent backgrounds for BOTH USB cameras (slot 0 and slot 1)
     assert client.post("/api/pick/background", json={"slot": 0}).status_code == 200

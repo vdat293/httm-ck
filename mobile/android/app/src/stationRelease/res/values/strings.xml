@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Trạm phân loại</string>
+    <string name="title_activity_main">@string/app_name</string>
+    <string name="package_name">vn.httm.phanloai.station</string>
+    <string name="custom_url_scheme">vn.httm.phanloai.station</string>
+</resources>

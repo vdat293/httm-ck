@@ -6,6 +6,8 @@ uvicorn[standard]>=0.30.0
 pydantic>=2.9.0
 pydantic-settings>=2.5.0
 python-multipart>=0.0.12
+cryptography>=43
+Pillow>=11
 
 # Database
 sqlalchemy>=2.0.35

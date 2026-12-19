@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#183242">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Trạm phân loại">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="apple-touch-icon" href="icon-192.png">
+  <link rel="icon" href="icon-192.png">
+  <title>Giám sát trạm phân loại</title>
+  <link rel="stylesheet" href="monitor.css">
+  <script type="module" src="monitor.js"></script>
+</head>
+<body>
+  <header><div class="wrap row"><h1>Trạm phân loại</h1><button id="logout" hidden>Đăng xuất</button></div></header>
+  <main class="wrap">
+    <section id="login" hidden>
+      <h2>Đăng nhập trạm</h2>
+      <form id="credentials">
+        <label>Tên tài khoản<input id="username" autocomplete="username" required maxlength="40" autocapitalize="none"></label>
+        <label>Mật khẩu<input id="password" type="password" autocomplete="current-password" required maxlength="128"></label>
+        <p class="error" id="loginError" role="alert"></p>
+        <button class="primary">Đăng nhập</button>
+      </form>
+      <p class="muted">Liên hệ chủ quản để nhận tài khoản hoặc đặt lại mật khẩu.</p>
+    </section>
+    <div class="row" id="network"><p id="connection" role="status">Đang kết nối…</p><button id="refresh">Cập nhật</button></div>
+    <div id="report" hidden>
+      <div class="row profile">
+        <span id="identity"></span>
+        <button id="accountToggle" aria-expanded="false" aria-controls="accountPanel">Tài khoản</button>
+      </div>
+      <section id="accountPanel" hidden>
+        <h2>Đổi mật khẩu cá nhân</h2>
+        <form id="passwordForm">
+          <label>Mật khẩu hiện tại<input id="oldSecret" type="password" autocomplete="current-password" maxlength="128" required></label>
+          <label>Mật khẩu mới (12–128 ký tự)<input id="newSecret" type="password" autocomplete="new-password" minlength="12" maxlength="128" required></label>
+          <label>Nhập lại mật khẩu mới<input id="confirmSecret" type="password" autocomplete="new-password" required></label>
+          <button class="primary">Lưu và đăng nhập lại</button>
+          <p class="error" id="passwordError" role="alert"></p>
+        </form>
+        <form id="adminForm" hidden>
+          <h2>Quản lý tài khoản</h2>
+          <label>Chọn tài khoản<select id="directory"></select></label>
+          <label id="nameField">Tên đăng nhập<input id="newUser" autocomplete="off" minlength="3" maxlength="40" required></label>
+          <label>Quyền truy cập<select id="role">
+            <option value="viewer">Nhân viên · Chỉ xem</option>
+            <option value="manager">Quản lý · Vận hành</option>
+            <option value="admin">Chủ quản · Toàn quyền</option>
+            <option value="disabled">Khóa tài khoản</option>
+          </select></label>
+          <label id="resetField">Đặt mật khẩu mới (12–128 ký tự)<input id="resetSecret" type="password" autocomplete="new-password" minlength="12" maxlength="128" required></label>
+          <p class="muted">Lưu thay đổi sẽ đăng xuất tài khoản đã chọn trên mọi thiết bị.</p>
+          <button class="primary">Lưu tài khoản</button>
+          <p id="accountResult" role="status"></p>
+        </form>
+      </section>
+      <a href="/" id="operate" hidden>Vận hành tay gắp →</a>
+      <p class="error" id="storage" role="alert" hidden>Ghi lịch sử bị lỗi. Kiểm tra cơ sở dữ liệu tại trạm.</p>
+      <nav aria-label="Trang giám sát">
+        <button id="homeTab" aria-pressed="true">Tổng quan</button>
+        <button id="historyTab" aria-pressed="false">Lịch sử</button>
+        <button id="errorTab" aria-pressed="false">Hàng lỗi <span id="badge">0</span></button>
+      </nav>
+      <div aria-live="polite"><button id="alert" class="notice" hidden></button></div>
+      <div id="live">
+        <section>
+          <h2>Thiết bị</h2>
+          <dl>
+            <div><dt>ESP32</dt><dd id="esp"></dd></div>
+            <div><dt>Băng chuyền</dt><dd id="belt"></dd></div>
+            <div><dt>Đọc mã QR</dt><dd id="scan"></dd></div>
+          </dl>
+          <p id="hint" class="muted" hidden>Mở trang Vận hành trên máy tính để bắt đầu quét.</p>
+        </section>
+        <section>
+          <div class="row"><h2 id="period">Lượt quét</h2><b id="total"></b></div>
+          <div class="zones" aria-label="Lọc các lượt quét gần đây">
+            <button data-zone="BAC" aria-pressed="false">Miền Bắc<b>0</b></button>
+            <button data-zone="TRUNG" aria-pressed="false">Miền Trung<b>0</b></button>
+            <button data-zone="NAM" aria-pressed="false">Miền Nam<b>0</b></button>
+            <button data-zone="ERROR" aria-pressed="false">Cần kiểm tra<b>0</b></button>
+          </div>
+          <p class="muted">Chạm vào khu vực để lọc 50 lượt gần nhất.</p>
+        </section>
+        <section>
+          <h2>Đối chiếu gắp thả</h2>
+          <dl>
+            <div><dt>Đã xác nhận thành công</dt><dd id="success"></dd></div>
+            <div><dt>Đang thực hiện</dt><dd id="running"></dd></div>
+            <div><dt>Chưa thành công hoặc gián đoạn</dt><dd id="missed"></dd></div>
+          </dl>
+          <p id="unlinked" class="muted"></p>
+        </section>
+        <section>
+          <div class="row"><h2>50 lượt gần nhất</h2><button id="reset" hidden>Xóa bộ lọc</button></div>
+          <input id="search" type="search" autocomplete="off" placeholder="Tìm mã vận đơn" aria-label="Tìm mã vận đơn">
+          <ol id="recent"></ol><p class="muted" id="empty"></p>
+        </section>
+      </div>
+      <div id="history" hidden>
+        <section>
+          <h2 id="historyTitle">Lịch sử bưu kiện</h2>
+          <form id="filters">
+            <label>Mã vận đơn<input type="search" id="query" placeholder="Tất cả mã" maxlength="64"></label>
+            <div class="pair">
+              <label>Ngày quét<input type="date" id="day"></label>
+              <label id="regionLabel">Khu vực<select id="region">
+                <option value="">Tất cả</option><option value="BAC">Miền Bắc</option>
+                <option value="TRUNG">Miền Trung</option><option value="NAM">Miền Nam</option>
+                <option value="ERROR">Cần kiểm tra</option>
+              </select></label>
+            </div>
+            <div class="pair"><button type="reset">Xóa bộ lọc</button><button class="primary">Tra cứu</button></div>
+          </form>
+          <p id="result" role="status"></p>
+          <ol id="records"></ol>
+          <button id="more" hidden>Xem thêm</button>
+        </section>
+      </div>
+      <section id="detail" hidden>
+        <button id="back">← Danh sách</button>
+        <h2 id="detailTitle"></h2>
+        <p id="detailMessage" role="status"></p>
+        <div id="item" hidden>
+          <dl id="facts"></dl>
+          <img id="photo" hidden alt="Ảnh từ trạm khi quét kiện">
+          <p id="noPhoto" class="muted"></p>
+          <div id="audit"></div>
+          <form id="resolution" hidden>
+            <h3>Xử lý kiện</h3>
+            <div class="pair">
+              <button type="button" id="openCamera">Quét bằng camera</button>
+              <button type="button" id="choose">Chọn ảnh tem</button>
+            </div>
+            <input type="file" id="file" accept="image/*" hidden>
+            <div id="finder" hidden>
+              <video id="video" autoplay playsinline muted></video>
+              <div class="pair"><button type="button" id="cancel">Đóng camera</button>
+                <button type="button" id="capture" class="primary">Đọc mã</button></div>
+            </div>
+            <p id="rescanMessage" role="status"></p>
+            <label>Mã vận đơn<input id="code" maxlength="64" placeholder="Nhập mã nếu có"></label>
+            <label>Chọn miền nhận<select id="zone" required>
+              <option value="">Chọn khu vực</option><option value="BAC">Miền Bắc</option>
+              <option value="TRUNG">Miền Trung</option><option value="NAM">Miền Nam</option>
+            </select></label>
+            <label>Ghi chú<input id="note" maxlength="240" placeholder="Cách xử lý hoặc tình trạng kiện"></label>
+            <p class="muted">Thao tác này chỉ cập nhật hồ sơ. Nhân viên cần chuyển kiện tới đúng khay.</p>
+            <button id="save" class="primary">Xác nhận xử lý</button>
+          </form>
+        </div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

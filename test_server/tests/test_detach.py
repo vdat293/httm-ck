@@ -183,7 +183,7 @@ def test_detach_and_detach_train_endpoints(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "DETACH_CAPTURE_DIR", tmp_path / "real_captures")
     monkeypatch.setattr(server, "detach_trackers", [ParcelTracker(), ParcelTracker()])
 
-    client = TestClient(server.app)
+    client = TestClient(server._station)
 
     # /detach & bounded API
     assert client.get("/detach").status_code == 200

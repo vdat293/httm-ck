@@ -52,7 +52,7 @@ def test_observation_route_uses_only_preclose_photos(tmp_path, monkeypatch):
                        (key, "usb", "demo", '{"photo_stage":"' + stage + '"}'))
             db.execute("INSERT INTO pick_attempt_photos VALUES (?,?,0,?)",
                        (key, "before" if key == "missing" else "confirm", photo))
-    client = TestClient(server.app)
+    client = TestClient(server._station)
     def observation(key):
         return client.get(f"/api/train-tay/history/{key}/alignment")
     assert observation("unknown").status_code == 404

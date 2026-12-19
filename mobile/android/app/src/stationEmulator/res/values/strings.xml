@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Trạm phân loại (Máy ảo)</string>
+    <string name="title_activity_main">@string/app_name</string>
+    <string name="package_name">vn.httm.phanloai.emulator</string>
+    <string name="custom_url_scheme">vn.httm.phanloai.emulator</string>
+</resources>

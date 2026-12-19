@@ -25,12 +25,13 @@ import cv2
 import numpy as np
 import serial
 import serial.tools.list_ports
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi import Request, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 BASE_DIR = Path(__file__).resolve().parent
-CAM_HELPER = BASE_DIR / "cam_capture"
+CAM_HELPER = Path(os.environ.get("HTTM_CAM_HELPER", BASE_DIR / "cam_capture"))
 CAM_FRAME_TTL = 5.0
 WAIT_FOR_IPHONE = os.environ.get("HTTM_SIDE_CAMERA") == "iphone"
 
@@ -42,6 +43,8 @@ from backend.app.ai.decoder import decode_image_codes
 from backend.app.hardware.serial_transport import SerialTransport
 from test_server.arm_kinematics import ArmGeometry, ArmSetup, GripRequest, JogRequest, JointJogRequest
 from test_server.batch_scan import BatchScan
+from test_server.parcel_history import EventWriter, ParcelHistory
+from test_server.web_build import DIST, PAGES, ensure_web_build
 from test_server.taught_line import AUTO_BELT_SPEED_PCT, TaughtLine
 from test_server.pick_history import PickHistory
 from test_server.grasp_observation import measure_open_grip, stationary_cylinder
@@ -473,8 +476,11 @@ class DualCameraManager:
             with self._lock:
                 if stopped.is_set():
                     return
+                # The camera helper writes packets only. Windows can supply a closed
+                # console input handle when the server runs without a terminal.
                 proc = subprocess.Popen(
-                    cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
+                    cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, bufsize=0,
                 )
                 self._proc = proc
         except OSError as exc:
@@ -607,6 +613,8 @@ dual_cam = DualCameraManager()
 available_cameras: list[dict[str, Any]] = []
 detach_trackers = [ParcelTracker(), ParcelTracker()]
 auto_pick_slot = 0
+parcel_history = None
+event_writer = None
 batch_scan = BatchScan(lambda slot: (dual_cam.uids[slot], *dual_cam.paired_frame(slot)),
                        lambda msg: serial_mgr._push_log("AUTO", msg))
 pick_controller = PickController(
@@ -660,6 +668,19 @@ def require_manual():
         raise HTTPException(409, "Đang chạy chế độ gắp thả tự động. Bấm Dừng trước khi thao tác tay.")
     if serial_mgr.arm_busy:
         raise HTTPException(409, "Đang chờ ESP32 xác nhận thao tác cánh tay.")
+
+
+def persist_pick(action, attempt, *args):
+    if action == "begin_pick":
+        code, zone, stamp = args
+        key = ("code", code)
+        event = None
+        if (code and batch_scan.active and batch_scan.slot == auto_pick_slot
+                and abs(batch_scan.seen.get(key, 0) - stamp) < 4):
+            event = batch_scan.events.get(key)
+        event_writer.submit(action, attempt, event, code, zone, stamp)
+    else:
+        event_writer.submit(action, attempt, *args)
 
 
 def handle_hardware_line(line: str):
@@ -774,7 +795,8 @@ async def reconnect_webcam():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global available_cameras
+    global available_cameras, parcel_history, event_writer
+    await asyncio.to_thread(ensure_web_build)
     PickHistory(TeachStore(TEACH_DB)).recover()
     serial_mgr.set_loop(asyncio.get_running_loop())
     serial_mgr.on_line = handle_hardware_line
@@ -801,6 +823,11 @@ async def lifespan(app: FastAPI):
     telemetry = asyncio.create_task(poll_serial_status(pinned if not serial_mgr.connected else ""))
     reconnect = asyncio.create_task(reconnect_webcam())
     try:
+        if parcel_history is None:
+            parcel_history = await asyncio.to_thread(ParcelHistory)
+        event_writer = await asyncio.to_thread(EventWriter, parcel_history)
+        batch_scan.persist = event_writer.submit
+        pick_controller.event_sink = persist_pick
         # Load and initialize the locator before accepting Auto commands.
         locator = ParcelOBBLocator.default()
         if locator.available:
@@ -815,9 +842,13 @@ async def lifespan(app: FastAPI):
         reconnect.cancel()
         serial_mgr.disconnect()
         dual_cam.stop()
+        batch_scan.persist = pick_controller.event_sink = None
+        if event_writer:
+            await asyncio.to_thread(event_writer.close)
+            event_writer = None
 
 
-app = FastAPI(title="Temporary Hardware Test Server", lifespan=lifespan)
+_station = FastAPI(title="Temporary Hardware Test Server", lifespan=lifespan)
 
 
 class CommandReq(BaseModel):
@@ -834,6 +865,7 @@ class CamSelectReq(BaseModel):
 
 class CamModeReq(BaseModel):
     parallel: bool
+    uids: tuple[str, str] | None = None
 
 
 class SpeedReq(BaseModel):
@@ -881,22 +913,18 @@ class DetachTrainCaptureReq(BaseModel):
     note: str = ""
 
 
-@app.get("/", response_class=HTMLResponse)
-async def index() -> HTMLResponse:
-    return HTMLResponse(
-        content=(BASE_DIR / "line.html").read_text(encoding="utf-8"),
-        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
-    )
+_station.mount("/assets", StaticFiles(directory=DIST / "assets", check_dir=False), name="assets")
 
 
-@app.get("/console")
-async def console_page():
-    return FileResponse(BASE_DIR / "index.html", headers={"Cache-Control": "no-store"})
+def station_page(name):
+    async def serve():
+        return FileResponse(DIST / f"{name}.html", media_type="text/html", headers={"Cache-Control": "no-store"})
+    return serve
 
 
-@app.get("/line.js")
-async def line_script():
-    return FileResponse(BASE_DIR / "line.js", media_type="text/javascript", headers={"Cache-Control": "no-store"})
+for page in PAGES:
+    _station.add_api_route("/" if page == "index" else "/" + page, station_page(page),
+                      methods=["GET"], name=page, include_in_schema=False)
 
 
 def line_pick_config(slot: int):
@@ -977,7 +1005,7 @@ def require_visual_gate(vision):
     return True
 
 
-@app.get("/api/line/readiness")
+@_station.get("/api/line/readiness")
 def line_readiness(slot: int = 0):
     slot = _validate_slot(slot)
     try:
@@ -996,7 +1024,15 @@ def line_readiness(slot: int = 0):
         return {"ready": False, "message": exc.detail}
 
 
-@app.get("/api/line/status")
+@_station.get("/api/line/frame/{slot}")
+async def line_frame(slot: int):
+    jpeg, _ = dual_cam.latest_frame(_validate_slot(slot))
+    if not jpeg:
+        raise HTTPException(409, "Camera chưa có ảnh mới.")
+    return Response(jpeg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@_station.get("/api/line/status")
 async def line_status():
     pick = pick_controller.status()
     scan = batch_scan
@@ -1014,10 +1050,11 @@ async def line_status():
                 fault=pick["message"] if pick["state"] == "fault" else None,
                 scan_count=scan.count, pick_count=pick_controller.completed, qr_ms=pick_controller.qr_ms,
                 training=pick_controller.training_status(),
-                objects=scan.objects, size=scan.size, events=events[-80:], testing=pick_test_state["running"])
+                objects=scan.objects, size=scan.size, latest=scan.latest,
+                events=events[-80:], testing=pick_test_state["running"])
 
 
-@app.post("/api/line/observe")
+@_station.post("/api/line/observe")
 async def line_observe(slot: int = 0):
     """Read-only camera analysis, independent of motor control."""
     slot = _validate_slot(slot)
@@ -1033,7 +1070,7 @@ async def line_observe(slot: int = 0):
     return {"ok": True}
 
 
-@app.post("/api/line/start")
+@_station.post("/api/line/start")
 async def line_start(slot: int = 0, mode: Literal["pick", "train"] = "pick"):
     global auto_pick_slot
     slot = _validate_slot(slot)
@@ -1072,8 +1109,10 @@ class PickReviewRequest(BaseModel):
     note: str = ""
 
 
-@app.post("/api/line/review-continue")
-async def line_review_continue(req: PickReviewRequest):
+@_station.post("/api/line/review-continue")
+async def line_review_continue(req: PickReviewRequest, request: Request):
+    if request.scope.get("station_role") == "manager" and req.delta is not None:
+        raise HTTPException(403, "Chỉ chủ quản được chỉnh góc servo.")
     if req.attempt_id is not None and req.attempt_id != (pick_controller.pending_review or {}).get("attempt_id"):
         raise HTTPException(409, "Lượt gắp đã thay đổi. Hãy xem ảnh của lượt hiện tại.")
     if not req.rating:
@@ -1084,7 +1123,7 @@ async def line_review_continue(req: PickReviewRequest):
         raise HTTPException(409, str(exc)) from exc
 
 
-@app.post("/api/line/stop")
+@_station.post("/api/line/stop")
 async def line_stop():
     serial_mgr.interrupt_arm()
     if pick_controller.active:
@@ -1094,7 +1133,7 @@ async def line_stop():
     return {"ok": True}
 
 
-@app.get("/api/train-tay/history")
+@_station.get("/api/train-tay/history")
 def train_history(slot: int = 0, before: int | None = None):
     uid = dual_cam.uids[_validate_slot(slot)]
     history = PickHistory(TeachStore(TEACH_DB))
@@ -1102,7 +1141,7 @@ def train_history(slot: int = 0, before: int | None = None):
     return history.page(TeachStore(TEACH_DB).calibration_uid(uid, "Mặc định"), "Mặc định", before)
 
 
-@app.get("/api/train-tay/history/{attempt_id}/image")
+@_station.get("/api/train-tay/history/{attempt_id}/image")
 def train_history_image(attempt_id: str, kind: Literal["confirm", "before", "after"] = "confirm"):
     jpeg = PickHistory(TeachStore(TEACH_DB)).photo(attempt_id, kind)
     if not jpeg:
@@ -1110,7 +1149,7 @@ def train_history_image(attempt_id: str, kind: Literal["confirm", "before", "aft
     return Response(jpeg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
-@app.get("/api/train-tay/history/{attempt_id}/alignment")
+@_station.get("/api/train-tay/history/{attempt_id}/alignment")
 def train_history_alignment(attempt_id: str):
     """Read-only image measurement. Never infer a servo correction from one view."""
     history = PickHistory(TeachStore(TEACH_DB))
@@ -1128,7 +1167,7 @@ def train_history_alignment(attempt_id: str):
         return dict(measured=False, message="Không đo được vị trí kẹp trên ảnh.")
 
 
-@app.post("/api/train-tay/history/{attempt_id}/review")
+@_station.post("/api/train-tay/history/{attempt_id}/review")
 def train_history_review(attempt_id: str, req: PickReviewRequest):
     store = TeachStore(TEACH_DB)
     history = PickHistory(store)
@@ -1156,7 +1195,7 @@ def train_history_review(attempt_id: str, req: PickReviewRequest):
     return {"ok": True, **saved, "next_prediction": next_prediction}
 
 
-@app.post("/api/train-tay/history/{attempt_id}/promote")
+@_station.post("/api/train-tay/history/{attempt_id}/promote")
 def train_history_promote(attempt_id: str):
     if pick_controller.active:
         raise HTTPException(409, "Dừng Auto trước khi cập nhật điểm chuẩn.")
@@ -1220,12 +1259,12 @@ def _build_report_profile(slot: int = 0) -> dict:
     return PickHistory(store).build_report_profile(uid, group, vision)
 
 
-@app.get("/api/train-tay/report-profile")
+@_station.get("/api/train-tay/report-profile")
 def train_report_profile(slot: int = 0):
     return _build_report_profile(slot)
 
 
-@app.post("/api/train-tay/report-profile/save")
+@_station.post("/api/train-tay/report-profile/save")
 def train_report_profile_save(slot: int = 0):
     profile = _build_report_profile(slot)
     REPORT_PROFILE_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -1241,7 +1280,7 @@ def train_report_profile_save(slot: int = 0):
     return {"ok": True, "path": str(REPORT_PROFILE_FILE), "profile": profile}
 
 
-@app.get("/api/train-tay/preview")
+@_station.get("/api/train-tay/preview")
 def train_preview(x: int, y: int, slot: int = 0):
     """Read-only. Coordinates are in the registered view, never an arm target."""
     uid, _, image = pick_snapshot(slot)
@@ -1258,26 +1297,6 @@ def train_preview(x: int, y: int, slot: int = 0):
         return vision.check_position({"center_px": [x, y]})
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
-
-
-@app.get("/train-tay")
-async def train_arm_page():
-    return FileResponse(BASE_DIR / "train_tay.html", headers={"Cache-Control": "no-store"})
-
-
-@app.get("/train-tay.js")
-async def train_arm_script():
-    return FileResponse(BASE_DIR / "train_tay.js", media_type="text/javascript", headers={"Cache-Control": "no-store"})
-
-
-@app.get("/teach")
-async def teach_page():
-    return FileResponse(BASE_DIR / "teach.html", headers={"Cache-Control": "no-store"})
-
-
-@app.get("/teach.js")
-async def teach_script():
-    return FileResponse(BASE_DIR / "teach.js", media_type="text/javascript", headers={"Cache-Control": "no-store"})
 
 
 def teach_xyz(pose):
@@ -1326,12 +1345,12 @@ def require_teach_view(frame):
             raise HTTPException(409, check["message"])
 
 
-@app.get("/teach/aruco.pdf")
+@_station.get("/teach/aruco.pdf")
 def aruco_sheet():
     return FileResponse(BASE_DIR / "aruco.pdf", media_type="application/pdf")
 
 
-@app.post("/api/teach/reference")
+@_station.post("/api/teach/reference")
 async def teach_reference(slot: int = 0, group: str = "Mặc định"):
     """Initialize a new, empty calibration group without changing previous samples."""
     require_manual()
@@ -1353,7 +1372,7 @@ async def teach_reference(slot: int = 0, group: str = "Mặc định"):
     return {"ok": True}
 
 
-@app.post("/api/teach/register-markers")
+@_station.post("/api/teach/register-markers")
 async def register_markers(slot: int = 0, group: str = "Mặc định"):
     """Bind four stationary markers once, in the already taught coordinate system."""
     slot, group = _validate_slot(slot), teach_group(group)
@@ -1396,7 +1415,7 @@ def auto_mapping(store, mapping, uid, group):
         return None
 
 
-@app.get("/api/teach/check")
+@_station.get("/api/teach/check")
 def teach_check(slot: int = 0, group: str = "Mặc định", trial_id: str | None = None):
     slot = _validate_slot(slot)
     group = teach_group(group)
@@ -1439,7 +1458,7 @@ def teach_check(slot: int = 0, group: str = "Mặc định", trial_id: str | Non
     return {**result, "object": obj}
 
 
-@app.get("/api/teach/map")
+@_station.get("/api/teach/map")
 def teach_map(slot: int = 0, group: str = "Mặc định"):
     uid, _, image = pick_snapshot(slot)
     size = image.shape[1::-1]
@@ -1457,7 +1476,7 @@ def teach_map(slot: int = 0, group: str = "Mặc định"):
                 triangles=mapping.triangles, groups=store.groups())
 
 
-@app.post("/api/teach/capture")
+@_station.post("/api/teach/capture")
 async def teach_capture(slot: int = 0, group: str = "Mặc định", with_pose: bool = True):
     return await _capture_teach_frame(slot, group, with_pose)
 
@@ -1517,7 +1536,7 @@ async def _capture_teach_frame(slot, group, with_pose, draft=None):
                 center_px=target.get("center_px") if target.get("status") == "located" else None)
 
 
-@app.post("/api/teach/trial/start")
+@_station.post("/api/teach/trial/start")
 async def start_teach_trial(slot: int = 0, edge: Literal["top", "bottom"] | None = None):
     """Record the unobstructed target before jogging the arm into the image."""
     async with arm_session() as stop_id:
@@ -1545,7 +1564,7 @@ async def start_teach_trial(slot: int = 0, edge: Literal["top", "bottom"] | None
         return {"id": shot["id"], "center_px": center, "edge": edge}
 
 
-@app.post("/api/teach/trial/{key}/{stage}")
+@_station.post("/api/teach/trial/{key}/{stage}")
 async def record_trial_pose(key: str, stage: Literal["open", "grip", "lift"], slot: int = 0):
     draft = teach_frame(key)
     if not draft.trial_center or (draft.pose is None) != (stage != "lift"):
@@ -1595,7 +1614,7 @@ async def record_trial_pose(key: str, stage: Literal["open", "grip", "lift"], sl
     return {"id": key, "pose": current.pose}
 
 
-@app.post("/api/teach/{key}/save")
+@_station.post("/api/teach/{key}/save")
 async def teach_save(key: str, x: int, y: int):
     require_manual()
     frame = teach_frame(key)
@@ -1608,7 +1627,7 @@ async def teach_save(key: str, x: int, y: int):
     return {"id": key}
 
 
-@app.get("/api/teach/{key}/predict")
+@_station.get("/api/teach/{key}/predict")
 def teach_predict(key: str, x: int, y: int):
     frame = teach_frame(key)
     require_teach_view(frame)
@@ -1633,7 +1652,7 @@ def teach_predict(key: str, x: int, y: int):
     return {**result, "xyz": teach_xyz(result["pose"]), "uncertain": uncertain}
 
 
-@app.get("/api/teach/{key}/image")
+@_station.get("/api/teach/{key}/image")
 def teach_photo(key: str):
     jpeg = TeachStore(TEACH_DB).photo(key)
     if not jpeg:
@@ -1641,7 +1660,7 @@ def teach_photo(key: str):
     return Response(jpeg, media_type="image/jpeg")
 
 
-@app.delete("/api/teach/{key}")
+@_station.delete("/api/teach/{key}")
 async def teach_delete(key: str):
     require_manual()
     if not TeachStore(TEACH_DB).delete(key):
@@ -1649,38 +1668,7 @@ async def teach_delete(key: str):
     return {"ok": True}
 
 
-@app.get("/detach", response_class=HTMLResponse)
-async def detach_page() -> HTMLResponse:
-    return HTMLResponse(
-        content=(BASE_DIR / "detach.html").read_text(encoding="utf-8"),
-        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
-    )
-
-
-@app.get("/detach-train", response_class=HTMLResponse)
-async def detach_train_page() -> HTMLResponse:
-    return HTMLResponse(
-        content=(BASE_DIR / "detach_train.html").read_text(encoding="utf-8"),
-        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
-    )
-
-
-@app.get("/pick.js")
-async def pick_script():
-    return FileResponse(BASE_DIR / "pick.js", headers={"Cache-Control": "no-cache"})
-
-
-@app.get("/arm.js")
-async def arm_script():
-    return FileResponse(BASE_DIR / "arm.js", headers={"Cache-Control": "no-cache"})
-
-
-@app.get("/samples.js")
-async def samples_script():
-    return FileResponse(BASE_DIR / "samples.js", headers={"Cache-Control": "no-cache"})
-
-
-@app.get("/api/status")
+@_station.get("/api/status")
 async def get_status():
     return {
         "serial": serial_mgr.status(),
@@ -1695,21 +1683,35 @@ async def get_status():
     }
 
 
-@app.post("/api/cam/refresh")
+@_station.post("/api/cam/refresh")
 async def refresh_cameras():
     global available_cameras
     available_cameras = await asyncio.to_thread(list_cameras)
     return {"ok": True, "available_cameras": available_cameras}
 
 
-@app.post("/api/cam/mode")
+@_station.post("/api/cam/mode")
 async def set_cam_mode(req: CamModeReq):
+    global WAIT_FOR_IPHONE
     require_manual()
-    dual_cam.start(parallel=req.parallel)
+    if req.uids is None:
+        dual_cam.start(parallel=req.parallel)
+    else:
+        # Validate the entire preset before stopping either stream.
+        devices = {c["uid"]: c for c in available_cameras if c.get("connected", True)}
+        first, second = req.uids
+        if first == second:
+            raise HTTPException(409, "Chọn hai nguồn hình khác nhau hoặc chỉ bật một camera.")
+        if any(uid and uid not in devices for uid in req.uids):
+            raise HTTPException(409, "Nguồn hình đã thay đổi. Tìm lại camera trong Thiết lập.")
+        WAIT_FOR_IPHONE = False
+        dual_cam.labels = [f"{devices[uid]['name']} ({devices[uid]['model']})" if uid else "OFF"
+                           for uid in req.uids]
+        dual_cam.start(uid0=first, uid1=second, parallel=req.parallel)
     return {"ok": True, "parallel": dual_cam.parallel}
 
 
-@app.post("/api/cam/{slot_id}/select")
+@_station.post("/api/cam/{slot_id}/select")
 async def select_cam(slot_id: int, req: CamSelectReq):
     global WAIT_FOR_IPHONE
     require_manual()
@@ -1730,7 +1732,7 @@ async def select_cam(slot_id: int, req: CamSelectReq):
     return {"ok": True, "slot": slot_id, "uid": req.uid}
 
 
-@app.get("/api/cam/{slot_id}/scan")
+@_station.get("/api/cam/{slot_id}/scan")
 def scan_camera(slot_id: int, after: float | None = None):
     if slot_id not in (0, 1):
         raise HTTPException(status_code=404, detail="Camera không tồn tại.")
@@ -1765,21 +1767,21 @@ def scan_camera(slot_id: int, after: float | None = None):
     return {"status": "ready", "frame_time": frame_time, "frame_size": frame_size, "codes": codes}
 
 
-@app.post("/api/serial/connect")
+@_station.post("/api/serial/connect")
 async def serial_connect(req: ConnectReq):
     require_manual()
     ok, msg = serial_mgr.connect(req.port)
     return {"ok": ok, "message": msg, "status": serial_mgr.status()}
 
 
-@app.post("/api/serial/disconnect")
+@_station.post("/api/serial/disconnect")
 async def serial_disconnect():
     require_manual()
     serial_mgr.disconnect()
     return {"ok": True, "status": serial_mgr.status()}
 
 
-@app.post("/api/serial/command")
+@_station.post("/api/serial/command")
 async def serial_command(req: CommandReq):
     command = req.command.strip()
     if "\r" in command or "\n" in command or command.startswith(("SORT:", "ARM:MOVE:")):
@@ -1794,7 +1796,7 @@ async def serial_command(req: CommandReq):
     return {"ok": ok, "command": command}
 
 
-@app.post("/api/system/start")
+@_station.post("/api/system/start")
 async def system_start():
     """Đợi tay về HOME trước khi thả băng chuyền."""
     async with arm_session() as stop_id:
@@ -1803,7 +1805,7 @@ async def system_start():
         return {"ok": serial_mgr.send("RELEASE_OBJECT"), "action": "SYSTEM_START"}
 
 
-@app.post("/api/system/estop")
+@_station.post("/api/system/estop")
 async def system_estop():
     """Dừng khẩn cấp: ngắt ngay băng chuyền và dừng chuỗi chuyển động cánh tay."""
     batch_scan.stop("Đã yêu cầu dừng khẩn cấp.")
@@ -1814,19 +1816,19 @@ async def system_estop():
     return {"ok": ok, "action": "EMERGENCY_STOP"}
 
 
-@app.post("/api/belt/start")
+@_station.post("/api/belt/start")
 async def belt_start():
     require_manual()
     return {"ok": serial_mgr.send("BELT:START")}
 
 
-@app.post("/api/belt/stop")
+@_station.post("/api/belt/stop")
 async def belt_stop():
     require_manual()
     return {"ok": serial_mgr.send("BELT:STOP")}
 
 
-@app.post("/api/belt/dir/{direction}")
+@_station.post("/api/belt/dir/{direction}")
 async def belt_dir(direction: str):
     require_manual()
     d = direction.upper()
@@ -1835,20 +1837,20 @@ async def belt_dir(direction: str):
     return {"ok": serial_mgr.send(f"BELT:DIR:{d}")}
 
 
-@app.post("/api/belt/speed")
+@_station.post("/api/belt/speed")
 async def belt_speed(req: SpeedReq):
     require_manual()
     pct = max(0, min(100, req.speed_pct))
     return {"ok": serial_mgr.send(f"BELT:SPEED:{pct}")}
 
 
-@app.post("/api/arm/home")
+@_station.post("/api/arm/home")
 async def arm_home():
     async with arm_session():
         return {"ok": True, "pose": await read_home_pose()}
 
 
-@app.post("/api/arm/servo")
+@_station.post("/api/arm/servo")
 async def arm_servo(req: ServoReq):
     require_manual()
     return {"ok": serial_mgr.send(f"SERVO:{req.servo_id}:{req.angle}")}
@@ -1904,12 +1906,12 @@ async def read_home_pose() -> list[int]:
     return await serial_mgr.read_pose("HOME", prefix, timeout=25)
 
 
-@app.get("/api/arm/setup")
+@_station.get("/api/arm/setup")
 def get_arm_setup():
     return arm_setup_from_disk()
 
 
-@app.post("/api/arm/geometry")
+@_station.post("/api/arm/geometry")
 async def set_arm_geometry(geometry: ArmGeometry):
     require_manual()
     setup = arm_setup_from_disk()
@@ -1918,7 +1920,7 @@ async def set_arm_geometry(geometry: ArmGeometry):
     return setup
 
 
-@app.post("/api/arm/position")
+@_station.post("/api/arm/position")
 async def arm_position():
     async with arm_session():
         pose = await serial_mgr.read_pose()
@@ -1926,7 +1928,7 @@ async def arm_position():
         return {"pose": pose, "xyz": geometry.forward(pose) if geometry else None}
 
 
-@app.post("/api/arm/jog")
+@_station.post("/api/arm/jog")
 async def arm_jog(req: JogRequest):
     async with arm_session() as stop_id:
         geometry = arm_setup_from_disk().geometry
@@ -1948,7 +1950,7 @@ async def arm_jog(req: JogRequest):
         return {"pose": pose, "xyz": xyz}
 
 
-@app.post("/api/arm/joint")
+@_station.post("/api/arm/joint")
 async def arm_joint(req: JointJogRequest):
     async with arm_session() as stop_id:
         current = await serial_mgr.read_pose()
@@ -1969,7 +1971,7 @@ async def arm_joint(req: JointJogRequest):
         return {"pose": pose, "xyz": geometry.forward(pose) if geometry else None}
 
 
-@app.post("/api/arm/gripper")
+@_station.post("/api/arm/gripper")
 async def arm_gripper(req: GripRequest):
     async with arm_session() as stop_id:
         setup = arm_setup_from_disk()
@@ -1999,13 +2001,22 @@ async def arm_gripper(req: GripRequest):
         return {"pose": current, "setup": setup}
 
 
+@_station.post("/api/line/grip/{action}")
+async def line_grip(action: str):
+    # Use the same movement interlocks and calibrated angles as the console.
+    if action not in ("open", "close"):
+        raise HTTPException(400, "Chỉ cho phép mở hoặc đóng kẹp.")
+    result = await arm_gripper(GripRequest(action=action))
+    return {"ok": True, "pose": result["pose"]}
+
+
 def _validate_slot(slot: int) -> int:
     if slot not in (0, 1):
         raise HTTPException(404, "Camera chỉ hỗ trợ slot 0 (Camera 1) hoặc 1 (Camera 2).")
     return slot
 
 
-@app.get("/api/pick/setup")
+@_station.get("/api/pick/setup")
 def get_pick_setup(summary: bool = False, slot: int = 0):
     slot = _validate_slot(slot)
     camera_uid = dual_cam.uids[slot]
@@ -2026,7 +2037,7 @@ def get_pick_setup(summary: bool = False, slot: int = 0):
     }
 
 
-@app.post("/api/pick/setup")
+@_station.post("/api/pick/setup")
 async def save_pick_setup(setup: PickSetup, slot: int | None = None):
     require_manual()
     if slot is not None:
@@ -2114,7 +2125,7 @@ def belt_background(uid: str) -> BeltVision | None:
     return entry[1] if entry else None
 
 
-@app.post("/api/pick/background")
+@_station.post("/api/pick/background")
 async def capture_belt_background(req: BeltBackgroundReq):
     require_manual()
     slot = _validate_slot(req.slot)
@@ -2232,7 +2243,7 @@ def _locate_on_image(
     return found
 
 
-@app.get("/api/pick/frame")
+@_station.get("/api/pick/frame")
 def get_pick_frame(
     locate: bool = False,
     calibrated: bool = True,
@@ -2262,7 +2273,7 @@ def get_pick_frame(
     return result
 
 
-@app.get("/api/pick/live")
+@_station.get("/api/pick/live")
 def locate_belt_live(
     after: float | None = None,
     slot: int = 0,
@@ -2298,7 +2309,7 @@ def locate_belt_live(
     }
 
 
-@app.post("/api/pick/pose")
+@_station.post("/api/pick/pose")
 async def get_pick_pose():
     require_manual()
     try:
@@ -2352,13 +2363,13 @@ def effective_routes(store: SampleStore):
     return routes
 
 
-@app.get("/api/pick/samples")
+@_station.get("/api/pick/samples")
 def list_pick_samples():
     store = SampleStore(PICK_SAMPLE_DB)
     return {"points": store.points(), "routes": effective_routes(store)}
 
 
-@app.post("/api/pick/samples/capture")
+@_station.post("/api/pick/samples/capture")
 async def capture_pick_sample(slot: int = 0, allow_multiple: bool = False, select_index: int | None = None):
     require_manual()
     slot = _validate_slot(slot)
@@ -2404,7 +2415,7 @@ def active_sample_draft(key: str):
     return draft, jpeg
 
 
-@app.post("/api/pick/samples/{key}/above")
+@_station.post("/api/pick/samples/{key}/above")
 async def get_sample_above(key: str):
     async with arm_session() as stop_id:
         draft, _ = active_sample_draft(key)
@@ -2414,7 +2425,7 @@ async def get_sample_above(key: str):
         return {"above_pose": pose}
 
 
-@app.post("/api/pick/samples/{key}/save")
+@_station.post("/api/pick/samples/{key}/save")
 async def save_pick_sample(key: str):
     async with arm_session() as stop_id:
         draft, grip_photo = active_sample_draft(key)
@@ -2426,7 +2437,7 @@ async def save_pick_sample(key: str):
         return {"id": key, "center_px": draft.center_px, "pose": pose, "above_pose": draft.above_pose}
 
 
-@app.get("/api/pick/samples/{key}/image")
+@_station.get("/api/pick/samples/{key}/image")
 def get_sample_image(key: str, at_grip: bool = False):
     jpeg = SampleStore(PICK_SAMPLE_DB).photo(key, at_grip)
     if jpeg is None:
@@ -2434,7 +2445,7 @@ def get_sample_image(key: str, at_grip: bool = False):
     return Response(jpeg, media_type="image/jpeg")
 
 
-@app.delete("/api/pick/samples/{key}")
+@_station.delete("/api/pick/samples/{key}")
 async def delete_pick_sample(key: str):
     require_manual()
     if not SampleStore(PICK_SAMPLE_DB).delete(key):
@@ -2442,7 +2453,7 @@ async def delete_pick_sample(key: str):
     return {"ok": True}
 
 
-@app.post("/api/pick/samples/route/{name}")
+@_station.post("/api/pick/samples/route/{name}")
 async def save_sample_route(name: str):
     if name not in ROUTE_NAMES:
         raise HTTPException(400, "Tư thế không hợp lệ.")
@@ -2453,7 +2464,7 @@ async def save_sample_route(name: str):
         return {"pose": pose}
 
 
-@app.get("/api/pick/samples/preview")
+@_station.get("/api/pick/samples/preview")
 def preview_sample_map(slot: int = 0, allow_multiple: bool = False, select_index: int | None = None):
     slot = _validate_slot(slot)
     uid, jpeg, vision, target = current_sample_target(
@@ -2541,7 +2552,7 @@ async def move_arm_smoothly(target_pose: list[int], stop_id: int) -> list[int]:
     return current
 
 
-@app.post("/api/pick/move-pose")
+@_station.post("/api/pick/move-pose")
 async def move_to_saved_pose(req: MovePoseReq):
     """Safely move arm to a specified 6-servo pose or saved route pose while keeping belt STOPPED."""
     pose = req.pose
@@ -2691,7 +2702,7 @@ async def plan_taught_cycle(slot: int):
                 prediction=prediction, transit_pose=vision.HOME, steps=steps)
 
 
-@app.post("/api/pick/test-cycle")
+@_station.post("/api/pick/test-cycle")
 async def run_pick_test_cycle(req: PickTestReq):
     """Preview or execute one pick and place with the belt stopped."""
     if req.mode != "taught":
@@ -2749,7 +2760,7 @@ async def run_pick_test_cycle(req: PickTestReq):
             raise
 
 
-@app.get("/api/pick/test-status")
+@_station.get("/api/pick/test-status")
 def get_pick_test_status():
     return {
         "pick_test": pick_test_state,
@@ -2757,7 +2768,7 @@ def get_pick_test_status():
     }
 
 
-@app.post("/api/pick/auto/camera-trial")
+@_station.post("/api/pick/auto/camera-trial")
 async def start_auto_camera_trial(req: AutoPickReq | None = None):
     global auto_pick_slot
     require_manual()
@@ -2777,7 +2788,7 @@ async def start_auto_camera_trial(req: AutoPickReq | None = None):
     return pick_controller.status()
 
 
-@app.post("/api/pick/auto/start")
+@_station.post("/api/pick/auto/start")
 async def start_auto_pick(req: AutoPickReq | None = None):
     global auto_pick_slot
     require_manual()
@@ -2813,14 +2824,14 @@ async def start_auto_pick(req: AutoPickReq | None = None):
     return pick_controller.status()
 
 
-@app.post("/api/pick/auto/stop")
+@_station.post("/api/pick/auto/stop")
 async def stop_auto_pick():
     serial_mgr.interrupt_arm()
     pick_controller.stop()
     return pick_controller.status()
 
 
-@app.get("/api/pick/auto/status")
+@_station.get("/api/pick/auto/status")
 def get_auto_pick_status():
     return pick_controller.status()
 
@@ -2858,7 +2869,7 @@ def _run_detach_on_slot(
     return result
 
 
-@app.get("/api/detach/live")
+@_station.get("/api/detach/live")
 def detach_live(
     slot: int = 0,
     detector: Literal["hybrid", "yolo", "background"] = "hybrid",
@@ -2890,7 +2901,7 @@ def detach_live(
     return result
 
 
-@app.get("/api/detach/snapshot")
+@_station.get("/api/detach/snapshot")
 def detach_snapshot(
     slot: int = 0,
     detector: Literal["hybrid", "yolo", "background"] = "hybrid",
@@ -2915,7 +2926,7 @@ def detach_snapshot(
     return result
 
 
-@app.post("/api/detach/rescan/{track_id}")
+@_station.post("/api/detach/rescan/{track_id}")
 def detach_rescan(track_id: int, slot: int = 0):
     slot = _validate_slot(slot)
     if not detach_trackers[slot].rescan(track_id):
@@ -2923,7 +2934,7 @@ def detach_rescan(track_id: int, slot: int = 0):
     return {"ok": True, "slot": slot, "track_id": track_id}
 
 
-@app.post("/api/detach/reset")
+@_station.post("/api/detach/reset")
 def detach_reset(slot: int | None = None):
     if slot is None:
         for tracker in detach_trackers:
@@ -2938,7 +2949,7 @@ def capture_store() -> RealCaptureStore:
     return RealCaptureStore(DETACH_CAPTURE_DIR)
 
 
-@app.get("/api/detach-train/list")
+@_station.get("/api/detach-train/list")
 def detach_train_list(
     category: str | None = None,
     camera_tag: str | None = None,
@@ -2951,7 +2962,7 @@ def detach_train_list(
     )
 
 
-@app.post("/api/detach-train/capture")
+@_station.post("/api/detach-train/capture")
 def detach_train_capture(req: DetachTrainCaptureReq):
     slot = _validate_slot(req.slot)
     uid, jpeg, image = pick_snapshot(slot)
@@ -2969,7 +2980,7 @@ def detach_train_capture(req: DetachTrainCaptureReq):
     return {"ok": True, "item": record, "counts": summary["counts"], "storage_dir": summary["storage_dir"]}
 
 
-@app.get("/api/detach-train/image/{item_id}")
+@_station.get("/api/detach-train/image/{item_id}")
 def detach_train_image(item_id: str):
     jpeg = capture_store().read_image(item_id)
     if jpeg is None:
@@ -2977,7 +2988,7 @@ def detach_train_image(item_id: str):
     return Response(jpeg, media_type="image/jpeg")
 
 
-@app.delete("/api/detach-train/item/{item_id}")
+@_station.delete("/api/detach-train/item/{item_id}")
 def detach_train_delete(item_id: str):
     store = capture_store()
     if not store.delete_item(item_id):
@@ -2985,17 +2996,22 @@ def detach_train_delete(item_id: str):
     return {"ok": True, "counts": store.list_items(limit=1)["counts"]}
 
 
-@app.delete("/api/detach-train/clear")
+@_station.delete("/api/detach-train/clear")
 def detach_train_clear(category: str | None = None, camera_tag: str | None = None):
     store = capture_store()
     removed = store.clear(category=category or None, camera_tag=camera_tag or None)
     return {"ok": True, "removed": removed, "counts": store.list_items(limit=1)["counts"]}
 
 
-def mjpeg_generator(slot_id: int):
+def mjpeg_generator(slot_id: int, session_valid=None):
     cond = dual_cam._conds[slot_id]
     last_sent = -1
+    check_at = 0
     while True:
+        if session_valid and time.monotonic() >= check_at:
+            if not session_valid():
+                return
+            check_at = time.monotonic() + 2
         with cond:
             if dual_cam.frame_counts[slot_id] == last_sent:
                 cond.wait(timeout=1.0)
@@ -3013,17 +3029,17 @@ def mjpeg_generator(slot_id: int):
         )
 
 
-@app.get("/api/cam/{slot_id}/stream")
-async def cam_stream(slot_id: int):
+@_station.get("/api/cam/{slot_id}/stream")
+async def cam_stream(slot_id: int, request: Request):
     if slot_id not in (0, 1):
         return JSONResponse({"ok": False, "error": "Invalid camera slot"}, status_code=404)
     return StreamingResponse(
-        mjpeg_generator(slot_id),
+        mjpeg_generator(slot_id, request.scope.get("station_session")),
         media_type="multipart/x-mixed-replace; boundary=frame",
     )
 
 
-@app.websocket("/ws/logs")
+@_station.websocket("/ws/logs")
 async def ws_logs(ws: WebSocket):
     await ws.accept()
     serial_mgr._ws_clients.add(ws)
@@ -3033,15 +3049,65 @@ async def ws_logs(ws: WebSocket):
             "logs": list(serial_mgr.logs)[-100:],
             "status": serial_mgr.status(),
         })
-        while True:
-            await ws.receive_text()
+        valid = ws.scope.get("station_session")
+        while not valid or await asyncio.to_thread(valid):
+            try:
+                await asyncio.wait_for(ws.receive_text(), timeout=2)
+            except asyncio.TimeoutError:
+                continue
+        await ws.close(code=1008)
     except WebSocketDisconnect:
         pass
     finally:
         serial_mgr._ws_clients.discard(ws)
 
 
+def mobile_snapshot():
+    online = serial_mgr.connected and time.time() - serial_mgr.last_uart_report < 5
+    return {
+        "online": online,
+        "belt": serial_mgr.belt_state if online else "UNKNOWN",
+        "observing": batch_scan.active,
+        "storage_error": bool(event_writer and event_writer.failed),
+        "counts": dict(batch_scan.zone_counts),
+        "recent": list(batch_scan.recent),
+    }
+
+
+def create_service(port):
+    from test_server.mobile_auth import Accounts
+    from test_server.mobile_view import mobile_app
+    global parcel_history
+    accounts = Accounts()
+    handoff = accounts.provision()
+    if handoff:
+        print("Tệp bàn giao mật khẩu cá nhân:", handoff)
+    if not any(role == "admin" for _, role in accounts.list_users()):
+        raise RuntimeError("Chạy quan_ly_mobile.bat để tạo tài khoản chủ quản.")
+    parcel_history = ParcelHistory()
+    return mobile_app(_station, mobile_snapshot, port, accounts=accounts, history=parcel_history)
+
+
+# Keep imports free of device and account I/O. Both ASGI and .bat use the same access checks.
+_service = None
+
+
+async def app(scope, receive, send):
+    global _service
+    if _service is None:
+        _service = create_service(int(os.environ.get("TEST_SERVER_PORT", "8099")))
+    await _service(scope, receive, send)
+
+
 if __name__ == "__main__":
     import uvicorn
+    from test_server.mobile_tls import certificate
+    from test_server.mobile_view import addresses, print_mobile_urls
+
     port = int(os.environ.get("TEST_SERVER_PORT", "8099"))
-    uvicorn.run(app, host="0.0.0.0", port=port, timeout_graceful_shutdown=3)
+    mobile = os.environ.get("HTTM_MOBILE") == "1"
+    cert, key = certificate(addresses() if mobile else [])
+    if mobile:
+        print_mobile_urls(port)
+    uvicorn.run(app, host="0.0.0.0" if mobile else "127.0.0.1", port=port, timeout_graceful_shutdown=3,
+                proxy_headers=False, ssl_certfile=cert, ssl_keyfile=key)

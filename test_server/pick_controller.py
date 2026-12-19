@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+import uuid
 from collections import deque
 from collections.abc import Callable
 
@@ -39,7 +40,7 @@ VISION_ERRORS = {
 }
 
 
-def read_zone(vision, image, contour, detail):
+def read_zone(vision, image, contour, detail, identity=None):
     if detail:
         x,y,w,h = cv2.boundingRect(contour)
         bounds = (max(x-18,0),max(y-18,0),min(x+w+18,image.shape[1]),min(y+h+18,image.shape[0]))
@@ -47,7 +48,11 @@ def read_zone(vision, image, contour, detail):
         inside = [code for code in codes if cv2.pointPolygonTest(
             contour, tuple(sum(pt[i] for pt in code.bbox)/4 for i in (0,1)), False) >= 0]
         if inside:
+            if identity is not None and len({c.raw_payload for c in inside}) == 1:
+                identity["code"] = inside[0].tracking_code
             return inside[0].zone if len({c.raw_payload for c in inside}) == 1 else "ERROR"
+    if identity is not None and vision.zone_for is PickVision.zone_for:
+        return vision.zone_for(image, contour, identity)
     return vision.zone_for(image, contour)
 
 
@@ -59,6 +64,8 @@ class PickController:
         self.camera_uid = camera_uid
         self.frame = frame
         self.completed = 0
+        self.event_sink = None
+        self.event_id = None
         self.learning: AutoTrial | None = None
         self.learning_task: asyncio.Task | None = None
         self.history = deque(maxlen=40)
@@ -268,12 +275,18 @@ class PickController:
             "resumed": resumed,
         }
 
+    def _finish_pick(self, outcome):
+        if self.event_id and self.event_sink:
+            self.event_sink("end_pick", self.event_id, outcome, time.time())
+        self.event_id = None
+
     def _end_learning(self, cancelled=None, *, ir_blocked=False):
         trial, self.learning = self.learning, None
         if self.learning_task:
             self.learning_task.cancel()
             self.learning_task = None
         if trial is None:
+            self._finish_pick("interrupted" if cancelled else "success")
             return "none", None
         saved, feedback = False, 0
         linked = self.connected() and self.camera_uid() == trial.vision.setup.camera_uid
@@ -310,6 +323,7 @@ class PickController:
         except Exception:
             logger.exception("Could not persist Auto result")
             text += " Lỗi ghi nhật ký hoặc cập nhật mẫu."
+        self._finish_pick(outcome)
         self._record_result(saved, text, trial.center, outcome)
         return outcome, trial
 
@@ -404,6 +418,8 @@ class PickController:
         sent = self.send("STOP") if send_stop else True
         if self.learning is not None:
             self._end_learning(fault or "Chu trình bị dừng.", ir_blocked=ir_blocked)
+        elif self.event_id:
+            self._finish_pick("interrupted")
         elif self.state == "locating" and isinstance(self.vision, TaughtLine):
             self._record_result(False, fault or "Đã dừng trước khi gắp.")
         self.vision = None
@@ -661,7 +677,12 @@ class PickController:
                     previous = None
                     continue
                 if previous is not None and stable_target(previous, found, vision.setup.frame_size[0]):
-                    zone = await asyncio.to_thread(read_zone, vision, image, found.pop("parcel"), detail[0] if detail else None)
+                    identity = {}
+                    args = (vision, image, found.pop("parcel"), detail[0] if detail else None)
+                    if self.event_sink:
+                        zone = await asyncio.to_thread(read_zone, *args, identity=identity)
+                    else:
+                        zone = await asyncio.to_thread(read_zone, *args)
                     if zone == "ERROR" and self.use_ir:
                         problem = self.message = QR_RETRY_MESSAGE
                         previous = found
@@ -714,6 +735,9 @@ class PickController:
                     if self.send(command):
                         self.target = {**found, "zone": zone}
                         self.state, self.message = "picking", f"Đang chạy chuỗi gắp thả vào khay {zone}."
+                        if self.event_sink:
+                            self.event_id = self.learning.key if self.learning else uuid.uuid4().hex
+                            self.event_sink("begin_pick", self.event_id, identity.get("code"), zone, frame_time)
                         if isinstance(vision,TaughtLine):
                             if self.learning is not None:
                                 self.learning_task = asyncio.create_task(self._watch_learning(self.learning))

@@ -1,0 +1,34 @@
+<section id="operations" hidden>
+  <div class="row"><h2>Vận hành tay gắp</h2><button id="exitControl">Đóng</button></div>
+  <div class="safety">
+    <button id="stopNow">Dừng khẩn cấp</button>
+    <p id="stopResult" role="alert"></p>
+  </div>
+  <p id="machine" role="status">Đang đọc trạng thái…</p>
+  <label>Camera<select id="lens"><option value="0">Camera 1</option><option value="1">Camera 2</option></select></label>
+  <img id="frame" alt="Ảnh trực tiếp từ camera trạm" hidden>
+  <p class="muted" id="feed"></p>
+  <p class="muted">Chỉ gửi lệnh khi trực tiếp quan sát được vùng làm việc.</p>
+  <div class="pair">
+    <button id="observe">Đọc mã QR</button>
+    <button id="auto" class="primary">Chạy tự động</button>
+  </div>
+  <p id="commandResult" role="status"></p>
+  <div id="review" hidden>
+    <h3>Đánh giá lần gắp</h3>
+    <img id="attemptPhoto" alt="Lần gắp đang chờ đánh giá" hidden>
+    <p id="attemptInfo"></p>
+    <div class="pair">
+      <button id="good">Đạt, chạy tiếp</button>
+      <button id="tune">Còn lệch, chạy tiếp</button>
+    </div>
+  </div>
+  <details>
+    <summary>Điều khiển thủ công</summary>
+    <div class="pair">
+      <button id="stopBelt">Dừng băng</button><button id="homeArm">Về HOME</button>
+      <button id="openGrip">Mở kẹp</button><button id="closeGrip">Đóng kẹp</button>
+    </div>
+  </details>
+  <button id="consoleLink" hidden>Thiết lập chuyên sâu trên trình duyệt ↗</button>
+</section>

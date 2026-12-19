@@ -138,7 +138,7 @@ class PickVision:
         }
 
     @staticmethod
-    def zone_for(image: np.ndarray, parcel: np.ndarray) -> str:
+    def zone_for(image: np.ndarray, parcel: np.ndarray, identity=None) -> str:
         x, y, width, height = cv2.boundingRect(parcel)
         border = 12
         left, top = max(0, x - border), max(0, y - border)
@@ -152,6 +152,8 @@ class PickVision:
                     matches.append(code)
         zones = {code.zone for code in matches if code.zone in ZONES}
         tracking = {code.tracking_code for code in matches if code.tracking_code}
+        if identity is not None and len(tracking) == 1 and len(zones) == 1:
+            identity["code"] = next(iter(tracking))
         return zones.pop() if len(zones) == 1 and len(tracking) <= 1 else "ERROR"
 
     @staticmethod

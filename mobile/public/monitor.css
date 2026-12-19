@@ -1,0 +1,68 @@
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: #f1f4f5;
+  color: #183242;
+  font: 16px/1.45 system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+.wrap { width: min(640px, 100% - 28px); margin: auto; }
+.profile { margin: 8px 0 12px; font-size: 14px; overflow-wrap: anywhere; }
+#operate { display: block; padding: 12px 15px; border-radius: 5px; background: #17566b; color: white; font-weight: 600; text-decoration: none; margin-bottom: 12px; }
+#adminForm { border-top: 1px solid #d3dde1; margin-top: 20px; padding-top: 16px; }
+.row, dl div, li { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+header { background: #183242; padding: 15px 0; color: white; }
+header span { color: #9fe2d4; font-size: 14px; }
+main { padding: 12px 0 28px; }
+h1, h2, p, dl, dd, ol { margin: 0; padding: 0; }
+h1 { font-size: 20px; }
+h2 { font-size: 17px; }
+section { background: white; padding: 14px; margin: 12px 0; border: 1px solid #d3dde1; border-radius: 6px; }
+dl div, li { border-top: 1px solid #e3ebee; padding: 9px 0; }
+dl, .muted, ol { margin-top: 10px; }
+dd, li span { font-weight: 600; text-align: right; }
+li strong { overflow-wrap: anywhere; margin-right: auto; }
+li span, time { white-space: nowrap; font-size: 14px; }
+.muted, time, #connection { color: #506370; font-size: 14px; }
+.ok { color: #116648; }
+.error, #connection.error, button[data-zone="ERROR"] { color: #ac2530; }
+button, input {
+  font: inherit; color: #17566b; min-height: 44px; border: 1px solid #a9bac3;
+  border-radius: 5px; background: white; padding: 7px 10px; min-width: 0;
+}
+button { cursor: pointer; font-size: 14px; font-weight: 600; flex-shrink: 0; }
+button:disabled { opacity: .6; }
+input { margin-top: 12px; width: 100%; color: inherit; }
+.zones { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-top: 12px; }
+.zones button { text-align: left; background: #f7f9fa; border-color: #d3dde1; }
+.zones button[aria-pressed="true"] { background: #17566b; color: white; border-color: #17566b; }
+b { font-size: 23px; display: block; }
+@media (min-width: 555px) { .zones { grid-template-columns: repeat(4, 1fr); } }
+[hidden] { display: none !important; }
+header button { background: transparent; border-color: #89a3b1; color: white; }
+header .wrap { min-width: 0; }
+figure { margin: 15px 0; }
+img, video { display: block; width: 100%; max-height: 48vh; object-fit: contain; margin-top: 12px; background: #183242; }
+figure img { width: auto; max-width: 100%; }
+h2, h3, p, strong, dd, button, figcaption { overflow-wrap: anywhere; }
+h3 { font-size: 16px; margin-bottom: 4px; }
+#identity { margin: 0 0 8px; }
+label { display: block; font-size: 14px; color: #435867; margin-top: 12px; min-width: 0; }
+label input, select { margin-top: 4px; display: block; font-size: 16px; }
+select { min-height: 44px; background: white; border: 1px solid #a9bac3; border-radius: 5px; color: #183242; font-family: inherit; width: 100%; padding: 6px; }
+input[type=date] { min-width: 0; max-width: 100%; padding: 5px; }
+.primary, nav [aria-pressed=true] { background: #17566b; color: white; border-color: #17566b; }
+.pair, nav { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px; }
+.pair:has(> [hidden]) { grid-template-columns: 1fr; }
+.pair:has(> button), form > button, #more { margin-top: 12px; }
+form > button, #more, .notice { width: 100%; }
+nav { grid-template-columns: repeat(3,minmax(0,1fr)); gap: 4px; position: sticky; top: 0; z-index: 1; background: #f1f4f5; padding: 5px 0; }
+nav button { padding-inline: 1px; }
+#badge { display: inline-block; padding: 0 5px; border-radius: 3px; color: #941924; background: #fde8e7; }
+.notice { color: #941924; background: #fff3f1; border-color: #d8a9a8; margin-top: 6px; text-align: left; }
+#records li { padding: 0; }
+#records button { width: 100%; border: 0; padding: 12px 0; text-align: left; font-size: 16px; }
+#records small { color: #506370; font-weight: 400; display: block; padding-top: 4px; }
+#detail h2, #audit p, #detailMessage:not(:empty), #rescanMessage:not(:empty), #loginError:not(:empty) { margin-top: 12px; }
+#resolution { border-top: 1px solid #d3dde1; margin-top: 16px; }
+@media(max-width: 390px) { .pair:has(input[type=date]) { grid-template-columns: 1fr; } }

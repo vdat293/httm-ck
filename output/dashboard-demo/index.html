@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Trạm phân loại bưu kiện · Bản trình diễn</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="header-content">
+      <strong>Trạm phân loại bưu kiện</strong>
+      <nav aria-label="Điều hướng chính">
+        <a href="#tong-quan">Tổng quan</a>
+        <a href="#giam-sat">Giám sát</a>
+        <a href="#lich-su">Lịch sử</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="tong-quan">
+    <div class="page-heading">
+      <h1>Tổng quan ca phân loại</h1>
+      <p>Bản trình diễn · Dữ liệu mẫu</p>
+    </div>
+
+    <dl class="summary" aria-label="Sản lượng ca mẫu">
+      <div class="total"><dt>Đã xử lý</dt><dd>128 <span>kiện</span></dd></div>
+      <div><dt>Miền Bắc</dt><dd>48</dd></div>
+      <div><dt>Miền Trung</dt><dd>31</dd></div>
+      <div><dt>Miền Nam</dt><dd>44</dd></div>
+      <div class="result-error"><dt>Hàng lỗi</dt><dd>5</dd></div>
+    </dl>
+
+    <div class="monitor" id="giam-sat">
+      <section class="panel" aria-labelledby="camera-title">
+        <h2 id="camera-title">Camera băng chuyền</h2>
+        <div class="camera-frame">Chưa kết nối camera</div>
+      </section>
+
+      <section class="panel" aria-labelledby="status-title">
+        <h2 id="status-title">Trạng thái thiết bị</h2>
+        <dl class="device-list">
+          <div><dt>ESP32-S3</dt><dd>Chưa kết nối</dd></div>
+          <div><dt>Băng chuyền</dt><dd>Chờ dữ liệu</dd></div>
+          <div><dt>Cánh tay robot</dt><dd>Chờ dữ liệu</dd></div>
+        </dl>
+      </section>
+    </div>
+
+    <section class="panel" id="lich-su" aria-labelledby="history-title">
+      <h2 id="history-title">Bưu kiện gần đây</h2>
+      <div class="table-wrap" role="region" aria-labelledby="history-title" tabindex="0">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Thời gian</th>
+              <th scope="col">Mã bưu kiện</th>
+              <th scope="col">Khu vực</th>
+              <th scope="col">Nhận diện</th>
+              <th scope="col">Kết quả</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td><time>09:42:16</time></td><td>BAC-048</td><td>Miền Bắc</td><td>QR</td><td>Đã phân loại</td></tr>
+            <tr><td><time>09:41:52</time></td><td>NAM-044</td><td>Miền Nam</td><td>Barcode</td><td>Đã phân loại</td></tr>
+            <tr><td><time>09:41:07</time></td><td>TRUNG-031</td><td>Miền Trung</td><td>OCR</td><td>Đã phân loại</td></tr>
+            <tr><td><time>09:40:33</time></td><td>—</td><td>Hàng lỗi</td><td>Mã không đọc được</td><td class="result-error">Cần kiểm tra</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

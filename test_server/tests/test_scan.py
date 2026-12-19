@@ -36,7 +36,7 @@ def test_scan_camera_returns_each_code_and_ignores_repeated_frames(monkeypatch):
         frame[y:y + height, x:x + width] = symbol
     now = time.time()
     publish_frame(camera, 0, frame, timestamp=now)
-    client = TestClient(server.app)
+    client = TestClient(server._station)
 
     result = client.get("/api/cam/0/scan").json()
     assert result["status"] == "ready"
@@ -85,7 +85,7 @@ def test_scan_keeps_each_qr_location_and_recovers_low_contrast_code(monkeypatch)
         h, w = symbol.shape
         frame[y:y + h, x:x + w] = symbol
     publish_frame(camera, 0, frame, timestamp=time.time())
-    response = TestClient(server.app).get("/api/cam/0/scan")
+    response = TestClient(server._station).get("/api/cam/0/scan")
 
     assert response.status_code == 200
     codes = response.json()["codes"]
@@ -114,7 +114,7 @@ def test_shipment_qr_and_barcode_share_details_and_use_recipient_province(monkey
     camera = server.DualCameraManager()
     monkeypatch.setattr(server, "dual_cam", camera)
     publish_frame(camera, 0, frame, timestamp=time.time())
-    response = TestClient(server.app).get("/api/cam/0/scan")
+    response = TestClient(server._station).get("/api/cam/0/scan")
     assert response.status_code == 200
     codes = {record["type"]: record for record in response.json()["codes"]}
     assert set(codes) == {"QR", "BARCODE"}
@@ -139,9 +139,28 @@ def test_refresh_cameras_prioritizes_usb_and_continuity(monkeypatch):
         {"uid": "usb", "is_usb": True, "is_continuity": False},
     ]
     monkeypatch.setattr(server.subprocess, "check_output", lambda *a, **k: json.dumps(sample).encode())
-    response = TestClient(server.app).post("/api/cam/refresh")
+    response = TestClient(server._station).post("/api/cam/refresh")
     assert response.status_code == 200
     assert [c["uid"] for c in response.json()["available_cameras"]] == ["usb", "iphone", "mac"]
+
+
+def test_camera_preset_validates_both_slots_before_switching(monkeypatch):
+    camera = server.DualCameraManager()
+    monkeypatch.setattr(server, "dual_cam", camera)
+    monkeypatch.setattr(server, "WAIT_FOR_IPHONE", False)
+    monkeypatch.setattr(server, "available_cameras", [
+        {"uid": uid, "name": uid, "model": "DSHOW"} for uid in ("cam-a", "cam-b")
+    ])
+    started = []
+    monkeypatch.setattr(camera, "start", lambda **kwargs: started.append(kwargs))
+    client = TestClient(server._station)
+    for invalid in [["cam-a", "cam-a"], ["cam-a", "missing"]]:
+        assert client.post("/api/cam/mode", json={"uids": invalid, "parallel": False}).status_code == 409
+    assert not started
+    assert client.post("/api/cam/mode", json={"uids": ["cam-b", "cam-a"], "parallel": False}).is_success
+    assert started == [dict(uid0="cam-b", uid1="cam-a", parallel=False)]
+    assert client.post("/api/cam/mode", json={"parallel": True}).is_success
+    assert started[-1] == {"parallel": True}
 
 
 def test_iphone_side_view_waits_for_one_phone_and_idle_robot(monkeypatch):
@@ -169,6 +188,6 @@ def test_iphone_side_view_waits_for_one_phone_and_idle_robot(monkeypatch):
     monkeypatch.setattr(server.serial_mgr, "arm_busy", False)
     server.attach_side_camera([mac, phone, webcam])
     assert started == [{"uid1": "iphone"}]
-    assert TestClient(server.app).post("/api/cam/1/select", json={"uid": ""}).status_code == 200
+    assert TestClient(server._station).post("/api/cam/1/select", json={"uid": ""}).status_code == 200
     server.attach_side_camera([phone])
     assert started == [{"uid1": "iphone"}, {"uid1": ""}]

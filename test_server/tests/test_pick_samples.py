@@ -45,7 +45,7 @@ def test_sample_saves_camera_anchor_two_photos_and_fresh_pose(monkeypatch, tmp_p
     monkeypatch.setattr(server, "PICK_SETUP_FILE", tmp_path / "pick_setup.json")
     monkeypatch.setattr(server, "BELT_BACKGROUND_FILE", tmp_path / "background.json")
     monkeypatch.setattr(server, "sample_drafts", {})
-    client = TestClient(server.app)
+    client = TestClient(server._station)
 
     def publish(image):
         ok, encoded = cv2.imencode(".jpg", image)

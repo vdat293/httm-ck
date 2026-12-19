@@ -110,16 +110,16 @@ def test_no_bad_sample_survives_done(training,case):
     assert not ctrl.history[0]["saved"]
 
 
-def test_train_page_and_preview_are_read_only(training,monkeypatch):
+def test_train_page_and_preview_are_read_only(training,monkeypatch,station_web):
     ctrl,store=training
     monkeypatch.setattr(server,"TEACH_DB",store.path)
     monkeypatch.setattr(server,"pick_snapshot",lambda slot:("usb",None,np.zeros((480,640,3))))
     monkeypatch.setattr(server,"check_view",lambda *a:dict(state="ok"))
     send=Mock()
     monkeypatch.setattr(server.serial_mgr,"send",send)
-    client=TestClient(server.app)
-    assert 'id="toggle"' in client.get("/train-tay").text
-    assert client.get("/train-tay.js").is_success
+    client=TestClient(server._station)
+    page = client.get("/train-tay").text
+    assert 'id="toggle"' in page and 'type="module"' in page
     assert client.get("/api/train-tay/preview?x=320&y=190").json()["method"]=="delaunay"
     assert client.get("/api/train-tay/preview?x=520&y=300").status_code==409
     assert len(points(store))==3
@@ -205,7 +205,7 @@ def test_duplicate_success_and_miss_are_durable_without_duplicate_samples(traini
     assert not history.page("other","Mặc định")["entries"]
     monkeypatch.setattr(server,"TEACH_DB",store.path)
     monkeypatch.setattr(server.dual_cam,"uids",["usb",""])
-    result = TestClient(server.app).get("/api/train-tay/history").json()
+    result = TestClient(server._station).get("/api/train-tay/history").json()
     assert result["counts"] == page["counts"]
     assert result["entries"][0]["center"] == [320,190]
     assert len(result["entries"][0]["above_pose"]) == 6
@@ -293,10 +293,13 @@ def test_attempt_saves_preclose_photo_and_serves_image(training, monkeypatch):
     trial = ctrl.learning
     grip_img = photo("before")
     open_img = photo("pushed")
-    ctrl.on_serial(trial.open_pose_line)
     frame_at = time.time()
     ctrl.frame = lambda: (open_img, frame_at)
-    ctrl.on_serial(trial.open_pose_line)
+    # Windows can give both reports and the intervening frame the same clock tick.
+    with monkeypatch.context() as clock:
+        clock.setattr(auto_learning, "time", Mock(time=Mock(side_effect=[frame_at - .02, frame_at + .02])))
+        ctrl.on_serial(trial.open_pose_line)
+        ctrl.on_serial(trial.open_pose_line)
     ctrl.on_serial("SORT:POSE:" + ",".join(map(str, trial.expected[0])))
     trial.observe(grip_img, time.time() - .35, 1)
     ctrl.on_serial("SORT:POSE:" + ",".join(map(str, trial.expected[1])))
@@ -311,7 +314,7 @@ def test_attempt_saves_preclose_photo_and_serves_image(training, monkeypatch):
 
     monkeypatch.setattr(server, "TEACH_DB", store.path)
     monkeypatch.setattr(server.dual_cam, "uids", ["usb", ""])
-    client = TestClient(server.app)
+    client = TestClient(server._station)
     hist = client.get("/api/train-tay/history").json()
     entry = hist["entries"][0]
     assert entry["outcome"] == "success"
@@ -328,7 +331,7 @@ def test_human_needs_tune_triggers_safe_1_to_2_degree_auto_adjustment_and_conver
     ctrl, store = training
     monkeypatch.setattr(server, "TEACH_DB", store.path)
     monkeypatch.setattr(server.dual_cam, "uids", ["usb", ""])
-    client = TestClient(server.app)
+    client = TestClient(server._station)
 
     # First pick succeeds with base interpolated pose P0.
     observe_cycle(ctrl)
@@ -383,7 +386,7 @@ def test_human_guided_delta_validation_promote_and_report_profile(training, monk
     monkeypatch.setattr(server, "REPORT_PROFILE_FILE", tmp_path / "report_profile.json")
     monkeypatch.setattr(server.dual_cam, "uids", ["usb", ""])
     monkeypatch.setattr(server.pick_controller, "vision", None)
-    client = TestClient(server.app)
+    client = TestClient(server._station)
 
     # Pending attempt cannot be reviewed.
     pending_id = ctrl.learning.key
@@ -446,7 +449,7 @@ def test_review_pause_holds_belt_until_operator_rates_and_only_saves_good(traini
     ctrl.auto_retry_miss = True
     monkeypatch.setattr(server, "TEACH_DB", store.path)
     monkeypatch.setattr(server, "pick_controller", ctrl)
-    client = TestClient(server.app)
+    client = TestClient(server._station)
 
     # Pick #1 succeeds -> pauses belt for operator review, does NOT auto-save into samples yet.
     base_pose = list(ctrl.learning.prediction["pose"])
@@ -537,7 +540,7 @@ def test_rl_policy_generalizes_approved_correction_and_excludes_poisoned_auto(tr
     ctrl, store = training
     monkeypatch.setattr(server, "TEACH_DB", store.path)
     monkeypatch.setattr(server.dual_cam, "uids", ["usb", ""])
-    client = TestClient(server.app)
+    client = TestClient(server._station)
 
     # Auto-save an initial sample at (320, 190), then human marks it 'needs_tune' -> poisoned auto point excluded!
     observe_cycle(ctrl)

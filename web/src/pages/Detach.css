@@ -1,0 +1,101 @@
+.container { display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr); }
+button.active { background: #e3f3ed; color: var(--green); border-color: #84b8a6; }
+.toolbar {
+  background: var(--card); border: 1px solid var(--border); border-radius: 5px;
+  padding: .8rem 1rem; display: flex; flex-wrap: wrap; align-items: center;
+  justify-content: space-between; gap: .75rem;
+}
+.toolbar label { display: inline-flex; flex-wrap: wrap; max-width: 100%; align-items: center; gap: .4rem; font-size: .92rem; color: var(--muted); }
+.toolbar label strong { color: var(--text); }
+
+.workspace > *, .card > *, .panel > * { min-width: 0; }
+.kpi-grid {
+  display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: .6rem;
+}
+.kpi {
+  background: var(--card); border: 1px solid var(--border); border-radius: 5px;
+  padding: .55rem .75rem; display: grid; gap: .12rem;
+}
+.kpi small { color: var(--muted); font-size: .78rem; }
+.kpi strong { font-size: 1.25rem; font-variant-numeric: tabular-nums; }
+.kpi.k-bac strong { color: var(--blue); }
+.kpi.k-trung strong { color: var(--amber); }
+.kpi.k-nam strong { color: var(--green); }
+.kpi.k-err strong { color: var(--red); }
+
+.workspace {
+  display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(320px, 1fr);
+  gap: 1rem; align-items: start;
+}
+.card {
+  background: var(--card); border: 1px solid var(--border); border-radius: 5px;
+  padding: 1rem; display: grid; gap: .8rem; min-width: 0;
+}
+.card-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; }
+
+.stage-wrap {
+  position: relative; width: 100%; aspect-ratio: 4 / 3;
+  background: #060b14; border-radius: 5px; overflow: hidden;
+  border: 1px solid #2a3a52;
+}
+.stage-wrap img, .stage-wrap canvas {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+}
+.stage-wrap img { object-fit: contain; }
+.stage-wrap canvas { cursor: pointer; }
+
+.legend {
+  display: flex; flex-wrap: wrap; gap: .4rem 1rem; padding: 0; margin: 0;
+  list-style: none; color: var(--muted); font-size: .84rem;
+}
+.legend li { display: inline-flex; align-items: center; gap: .4rem; }
+.sw { width: 14px; height: 10px; border-radius: 3px; border: 2px solid currentColor; display: inline-block; }
+.sw.dot { width: 10px; height: 10px; border-radius: 50%; background: currentColor; border: 0; }
+
+.obj-list { display: grid; gap: .75rem; list-style: none; padding: 0; margin: 0; }
+.obj-card {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 5px;
+  padding: .8rem; display: grid; gap: .55rem; transition: border-color .15s;
+}
+.obj-card.selected { border-color: var(--cyan); box-shadow: 0 0 0 1px var(--cyan); }
+.obj-card:hover { border-color: #5b789c; }
+
+.kv {
+  display: grid; grid-template-columns: auto minmax(0, 1fr);
+  gap: .22rem .75rem; margin: 0; font-size: .88rem;
+}
+.kv dt { color: var(--muted); }
+.kv dd { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
+
+.coords-bar {
+  display: flex; flex-wrap: wrap; gap: .4rem .8rem;
+  font-size: .82rem; color: var(--muted); font-variant-numeric: tabular-nums;
+  padding-top: .35rem; border-top: 1px dashed #2a3a52;
+}
+.coords-bar b { color: var(--text); }
+
+details.box {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 5px; padding: .5rem .7rem;
+}
+details.box summary { cursor: pointer; font-weight: 600; font-size: .86rem; color: var(--cyan); }
+pre.json-view {
+  margin: .5rem 0 0; max-height: 280px; overflow: auto;
+  font: .78rem/1.45 ui-monospace, SFMono-Regular, monospace; color: var(--text);
+  white-space: pre-wrap; word-break: break-word;
+}
+.empty-state {
+  padding: 1.5rem 1rem; text-align: center; color: var(--muted);
+  border: 1px dashed var(--border); border-radius: 5px;
+}
+.status-line { font-size: .88rem; color: var(--muted); min-height: 1.3em; }
+.status-line.ok { color: var(--green); }
+.status-line.err { color: var(--red); }
+
+@media (max-width: 1024px) {
+  .workspace { grid-template-columns: minmax(0, 1fr); }
+  .kpi-grid { order: 1; }
+  .kpi-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+@media (max-width: 600px) {
+  .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

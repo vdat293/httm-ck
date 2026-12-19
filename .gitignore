@@ -7,6 +7,8 @@ venv/
 
 # Database & runtime snapshots
 backend/storage/*.db
+backend/storage/*.db-*
+backend/storage/mobile-private/
 backend/storage/snapshots/*
 !backend/storage/snapshots/.gitkeep
 
@@ -26,6 +28,19 @@ ai_training/weights/*.onnx
 runs/
 
 # Web & Mobile
+mobile/android/key.properties
+mobile/android/.signing/
+output/TramPhanLoai-*.apk
+output/TramPhanLoai-*.apk.sha256
+output/TramPhanLoai-QR*.html
+output/TramPhanLoai-QR*.png
+mobile/android/**/*.keystore
+mobile/android/**/*.jks
+mobile/ios/**/*.p12
+mobile/ios/**/*.mobileprovision
+mobile/**/*.ipa
+mobile/**/*.apk
+mobile/**/*.aab
 node_modules/
 dist/
 build/
@@ -49,6 +64,7 @@ test_server/pick_samples.sqlite3*
 output/bringup_*.log
 output/esp32_flash_backup_*/
 output/teaching_backup_*/
+output/httm-mobile-source*.zip
 test_server/teach.sqlite3*
 test_server/report_profile.json
 

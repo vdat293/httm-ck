@@ -61,7 +61,7 @@ def test_gripper_and_xyz_use_confirmed_serial_pose_and_keep_belt_stopped(monkeyp
     monkeypatch.setattr(server, "serial_mgr", serial)
     monkeypatch.setattr(server, "ARM_SETUP_FILE", tmp_path / "arm_setup.json")
     server.save_arm_setup(ArmSetup(geometry=arm_geometry()))
-    client = TestClient(server.app)
+    client = TestClient(server._station)
 
     assert client.post("/api/arm/gripper", json={"action": "save_open"}).json()["setup"]["gripper_open"] == 123
     assert client.post("/api/arm/gripper", json={"action": "step", "delta": -3}).json()["pose"][5] == 120
@@ -111,7 +111,7 @@ def test_console_waits_for_home_completion_before_releasing_belt(monkeypatch):
 
     monkeypatch.setattr(serial, "send", send)
     monkeypatch.setattr(server, "serial_mgr", serial)
-    response = TestClient(server.app).post("/api/system/start")
+    response = TestClient(server._station).post("/api/system/start")
     assert response.status_code == 200 and response.json()["ok"]
     assert commands == ["HOME", "RELEASE_OBJECT"]
 
@@ -137,7 +137,7 @@ def test_six_angle_target_uses_confirmed_segments_then_wrist_and_gripper(monkeyp
 
     uart.read_pose = reply
     monkeypatch.setattr(server, "serial_mgr", uart)
-    client = TestClient(server.app)
+    client = TestClient(server._station)
     def move(pose):
         return client.post("/api/pick/move-pose", json={"pose": pose})
 
@@ -169,6 +169,6 @@ def test_six_angle_target_cannot_resume_after_stop(monkeypatch):
 
     uart.read_pose = reply
     monkeypatch.setattr(server, "serial_mgr", uart)
-    response = TestClient(server.app).post("/api/pick/move-pose", json={"pose": [20]*6})
+    response = TestClient(server._station).post("/api/pick/move-pose", json={"pose": [20]*6})
     assert response.status_code == 409
     assert len(sent) == 1 and not uart.arm_busy

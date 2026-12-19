@@ -1,0 +1,18 @@
+{
+  "appId": "vn.httm.phanloai",
+  "appName": "Trạm phân loại",
+  "webDir": "dist",
+  "loggingBehavior": "none",
+  "server": {
+    "androidScheme": "https"
+  },
+  "android": {
+    "allowMixedContent": false
+  },
+  "plugins": {
+    "LocalNotifications": {
+      "smallIcon": "ic_stat_parcel",
+      "iconColor": "#17566b"
+    }
+  }
+}

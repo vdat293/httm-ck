@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="vi">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mô hình 3D · Trạm phân loại bưu kiện</title>
+<style>
+  * { box-sizing: border-box }
+  body { margin: 0; background: #141c23; color: #edf2f2; font: 15px/1.5 system-ui, sans-serif }
+  main { max-width: 1520px; margin: auto; padding: 30px clamp(16px, 4vw, 64px) }
+  header { display: flex; align-items: end; justify-content: space-between; gap: 16px; margin-bottom: 22px; flex-wrap: wrap }
+  h1 { margin: 0; font-size: clamp(24px, 4vw, 38px); line-height: 1.12; letter-spacing: -.035em }
+  p { margin: 0 }
+  header p { color: #adc0c5; margin-top: 7px }
+  a, button { font: inherit; color: inherit }
+  .download, button { padding: 7px 11px; border: 1px solid #52646b; background: #202e36; border-radius: 7px; cursor: pointer; text-decoration: none }
+  button:hover, .download:hover, [aria-pressed="true"] { background: #36524f; border-color: #82c9b7 }
+  .layout { display: grid; grid-template-columns: minmax(0, 1fr) 270px; gap: 16px }
+  .stage { position: relative; min-height: 565px; overflow: hidden; border: 1px solid #3b515a; border-radius: 12px; background: #202e37 }
+  canvas { position: absolute; inset: 0; display: block; width: 100%; height: 100%; cursor: grab; touch-action: none }
+  canvas:active { cursor: grabbing }
+  .controls { position: absolute; display: flex; gap: 6px; flex-wrap: wrap; left: 12px; top: 12px; right: 12px; pointer-events: none }
+  .controls button { pointer-events: auto; background-color: #18272eea; font-size: 13px }
+  .controls button:hover, .controls [aria-pressed="true"] { background-color: #36524f }
+  .hint, #error { position: absolute; bottom: 11px; left: 13px; right: 12px; color: #d5e2e2; font-size: 12px; pointer-events: none; text-shadow: 0 1px 3px #000 }
+  aside { border: 1px solid #3b515a; border-radius: 12px; padding: 14px; background: #1b272f }
+  aside h2 { margin: 0 0 9px; font-size: 16px }
+  #parts { display: grid; gap: 4px }
+  #parts button { text-align: left; display: flex; gap: 9px; align-items: center; background: transparent; border-color: transparent; padding: 5px 7px; font-size: 14px }
+  #parts button:hover, #parts [aria-pressed="true"] { background: #2d4444; border-color: #628781 }
+  .dot { width: 9px; height: 9px; flex: 0 0 9px; border-radius: 50%; background: var(--dot) }
+  #description { border-top: 1px solid #40545b; margin-top: 10px; padding-top: 10px; color: #c0d0d3; font-size: 13px; min-height: 73px }
+  .markers { position: absolute; inset: 0; pointer-events: none; overflow: hidden }
+  .marker { position: absolute; transform: translate(-50%, calc(-100% - 9px)); background: #101b20e8; color: #f0f6f5; border: 1px solid #9abdb4; border-radius: 5px; padding: 3px 7px; font-size: 12px; white-space: nowrap }
+  .marker::after { content: ""; position: absolute; height: 8px; width: 1px; background: #d5eae5; top: 100%; left: 50% }
+  .note { margin-top: 12px; color: #adc0c5; font-size: 13px }
+  .simulation { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px }
+  .simulation #drop-parcel { background: #a8ddc5; border-color: #a8ddc5; color: #14291f; font-weight: 650 }
+  .simulation #drop-parcel:hover:not(:disabled) { background: #c3efda }
+  .simulation button:disabled { opacity: .55; cursor: default }
+  .simulation p { flex: 1 1 220px; color: #c0d0d3; font-size: 13px }
+  .destinations { display: flex; flex-wrap: wrap; align-items: center; gap: 6px }
+  .destinations button { min-width: 38px; font-weight: 700 }
+  .sort-settings { margin-top: 10px; padding: 11px 12px; border: 1px solid #3b515a; border-radius: 9px }
+  .sort-settings label { display: grid; gap: 3px; color: #cedddd; font-size: 13px }
+  .sort-settings select, .sort-settings input { max-width: 100%; font: inherit; color: #edf2f2; background: #202e36; border: 1px solid #52646b; border-radius: 6px; padding: 6px 8px }
+  .sort-settings select:disabled, .sort-settings input:disabled { opacity: .65 }
+  .qr-fields { display: flex; flex-wrap: wrap; align-items: end; gap: 8px 12px; margin-top: 8px }
+  .qr-fields[hidden], .qr-fields label[hidden] { display: none }
+  .qr-fields .qr-payload { flex: 1 1 220px; min-width: 0 }
+  .qr-fields .qr-condition { display: flex; align-items: center; min-height: 34px }
+  .qr-fields .qr-feedback { flex-basis: 100%; color: #adc0c5; font-size: 13px }
+  .demo-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px }
+  .demo-controls button:disabled { opacity: .55; cursor: default }
+  #run-demo { border-color: #82c9b7 }
+  .tray-counts { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 6px; padding: 0; margin: 8px 0 0; list-style: none; font-size: 13px }
+  .tray-counts li { display: flex; justify-content: space-between; gap: 6px; padding: 5px 8px; border: 1px solid #52646b; border-radius: 6px }
+  .tray-counts [data-full="true"], #tray-alert { color: #fff1db; background: #533327; border-color: #b77251 }
+  #tray-alert { padding: 8px 11px; margin-top: 8px; border: 1px solid #b77251; border-radius: 6px }
+  :focus-visible { outline: 2px solid #a4ebd4; outline-offset: 2px }
+  @media (max-width: 820px) {
+    .layout { grid-template-columns: 1fr }
+    .stage { min-height: 490px }
+    #parts { grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)) }
+  }
+  @media (max-width: 460px) { .stage { min-height: 400px } }
+</style>
+<main>
+  <header>
+    <div>
+      <h1>Trạm phân loại bưu kiện</h1>
+      <p>Mô hình 3D · Đế gỗ 60 × 50 cm</p>
+    </div>
+    <a class="download" href="tram-phan-loai.glb" download>Tải mô hình .glb</a>
+  </header>
+  <div class="layout">
+    <div>
+    <section class="stage" aria-label="Khung xem mô hình 3D">
+      <canvas id="view" tabindex="0" aria-label="Mô hình 3D. Dùng các phím mũi tên để xoay và phím cộng hoặc trừ để thu phóng."></canvas>
+      <div id="markers" class="markers" aria-hidden="true"></div>
+      <div class="controls">
+        <button type="button" data-view="iso" aria-pressed="true">Phối cảnh</button>
+        <button type="button" data-view="top" aria-pressed="false">Nhìn từ trên</button>
+        <button type="button" data-view="front" aria-pressed="false">Mặt trước</button>
+        <button type="button" id="label-toggle" aria-pressed="false">Hiện nhãn</button>
+        <button type="button" id="zoom-in" aria-label="Phóng to">+</button>
+        <button type="button" id="zoom-out" aria-label="Thu nhỏ">−</button>
+      </div>
+      <p class="hint">Kéo để xoay · Cuộn hoặc chụm hai ngón để thu phóng</p>
+      <p id="error" hidden></p>
+    </section>
+    <div class="sort-settings">
+      <label for="sort-mode">Cách phân loại
+        <select id="sort-mode" disabled>
+          <option value="manual">Chọn khay thủ công</option>
+          <option value="qr">Tự động theo QR</option>
+        </select>
+      </label>
+      <div id="qr-fields" class="qr-fields" hidden>
+        <label for="qr-example">Bưu kiện mẫu
+          <select id="qr-example">
+            <option value="bac">Miền Bắc · 260101</option>
+            <option value="trung">Miền Trung · 260104</option>
+            <option value="nam">Miền Nam · 260107</option>
+            <option value="damaged">Bưu kiện hư hỏng · 260101</option>
+            <option value="invalid">Mã QR không hợp lệ</option>
+            <option value="missing">Không đọc được mã QR</option>
+            <option value="custom">Nhập nội dung khác</option>
+          </select>
+        </label>
+        <label class="qr-payload" for="qr-payload">Nội dung mã QR
+          <input id="qr-payload" type="text" maxlength="4096" value="260101" placeholder="Ví dụ BAC-001 hoặc JSON">
+        </label>
+        <label class="qr-condition" for="qr-damaged">
+          <input id="qr-damaged" type="checkbox"> Bưu kiện hư hỏng
+        </label>
+        <label id="qr-image-field" for="qr-image" hidden>Tải ảnh mã QR
+          <input id="qr-image" type="file" accept="image/*">
+        </label>
+        <p id="qr-feedback" class="qr-feedback" role="status">Dùng mã mẫu hoặc nhập nội dung đã giải mã từ tem QR.</p>
+      </div>
+    </div>
+    <div class="simulation" aria-label="Mô phỏng phân loại bưu kiện">
+      <button type="button" id="drop-parcel" disabled>Thả bưu kiện</button>
+      <button type="button" id="reset-parcel" disabled>Đặt lại</button>
+      <div class="destinations" role="group" aria-label="Chọn khay đích">
+        <button type="button" data-tray="F" aria-label="F, Hàng lỗi" title="Hàng lỗi" aria-pressed="false" disabled>F</button>
+        <button type="button" data-tray="B" aria-label="B, Bắc" title="Bắc" aria-pressed="false" disabled>B</button>
+        <button type="button" data-tray="T" aria-label="T, Trung" title="Trung" aria-pressed="false" disabled>T</button>
+        <button type="button" data-tray="N" aria-label="N, Nam" title="Nam" aria-pressed="false" disabled>N</button>
+      </div>
+      <p id="parcel-status" role="status">Bưu kiện đang ở giỏ nạp.</p>
+    </div>
+    <div class="demo-controls" aria-label="Demo chạy liên tục">
+      <button type="button" id="run-demo" disabled>Chạy liên tục</button>
+      <button type="button" id="clear-trays" disabled>Lấy hàng khỏi các khay</button>
+    </div>
+    <ul id="tray-counts" class="tray-counts" aria-label="Số kiện trong từng khay"></ul>
+    <p id="tray-alert" role="alert" hidden></p>
+    </div>
+    <aside aria-labelledby="parts-title">
+      <h2 id="parts-title">Linh kiện và cụm lắp ráp</h2>
+      <div id="parts"></div>
+      <p id="description" aria-live="polite">Chọn một mục để xác định vị trí trên mô hình.</p>
+    </aside>
+  </div>
+  <p class="note">Đế 60 × 50 cm. Tâm khay F cách mép trước 18 cm, tâm khay N cách mép sau 10 cm. Sức chứa mô phỏng là 4 kiện mỗi khay.</p>
+</main>
+<script src="mo-hinh.js" defer></script>
+</html>

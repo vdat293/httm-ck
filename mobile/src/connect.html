@@ -1,0 +1,62 @@
+<div class="row tools">
+  <button id="stationName" disabled title="Địa chỉ máy trạm">Chưa kết nối</button>
+  <button id="theme" aria-label="Chuyển giao diện sáng tối">Giao diện</button>
+</div>
+<section id="pairing">
+  <svg class="conveyor" viewBox="0 0 320 114" aria-hidden="true" fill="none">
+    <defs>
+      <pattern id="rollers" width="18" height="16" patternUnits="userSpaceOnUse" y="89">
+        <circle cx="9" cy="8" r="4" fill="#81afaF"/>
+      </pattern>
+      <g id="parcel">
+        <path fill="#ffcf89" d="M0 0h54v46H0z"/>
+        <path fill="#dfa263" d="M39 0h15v46H39z"/>
+        <path fill="#fff1ce" d="M15 0h9v15l-4-2-5 2z"/>
+        <path fill="#fff" d="M6 26h22v14H6z"/>
+        <path stroke="#183242" stroke-width="2" d="M10 29v8m4-8v8m3-8v8m6-8v8"/>
+      </g>
+    </defs>
+    <rect width="320" height="114" rx="14" fill="#153744"/>
+    <path stroke="#27505b" stroke-dasharray="3 5" d="M0 28h320M0 58h320M54 0v87M266 0v87"/>
+    <path stroke="#53838c" stroke-width="7" d="M106 89V24q0-8 8-8h92q8 0 8 8v65"/>
+    <rect x="138" y="10" width="44" height="14" rx="5" fill="#91bcbf"/>
+    <rect x="147" y="19" width="26" height="7" rx="3" fill="#71f3cc"/>
+    <use href="#parcel" transform="translate(26 57) scale(.65)"/>
+    <use href="#parcel" transform="translate(133 41)"/>
+    <use href="#parcel" transform="translate(249 51) scale(.78)"/>
+    <path fill="#74ffdb" opacity=".18" d="M147 26h26l24 35h-74z"/>
+    <path stroke="#74ffdb" stroke-width="2" d="M123 61h74"/>
+    <path stroke="#84e6d1" stroke-width="2.5" stroke-linecap="round" d="m76 65 5 5-5 5m9-10 5 5-5 5m144-10 5 5-5 5m9-10 5 5-5 5"/>
+    <rect x="9" y="87" width="302" height="18" rx="9" fill="#345f6b"/>
+    <rect x="15" y="89" width="290" height="16" rx="8" fill="url(#rollers)"/>
+  </svg>
+  <h2>Kết nối trạm</h2>
+  <p class="muted">Dùng chung Wi-Fi với máy trạm. Mở trang <strong>QR kết nối</strong> trên máy tính rồi quét mã.</p>
+  <video id="scanner" muted playsinline hidden></video>
+  <button id="pairScan" class="primary">Quét mã QR của trạm</button>
+  <label class="file-pick">
+    <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-width="2">
+      <rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="9" cy="9" r="2"/>
+      <path d="m4 18 5-5 3 3 4-5 5 6"/>
+    </svg>
+    Chọn ảnh QR<input id="qrFile" type="file" accept="image/*">
+  </label>
+  <form id="pairForm">
+    <label>Địa chỉ HTTPS của trạm<input id="stationUrl" type="url" autocomplete="off" inputmode="url" autocapitalize="none"
+       placeholder="https://192.168.1.20:8099" maxlength="255" required></label>
+    <p class="muted">Đối chiếu địa chỉ với máy trạm trước khi kết nối.</p>
+    <button id="connect">Kết nối</button>
+    <p id="pairResult" role="status"></p>
+  </form>
+  <details class="pair-help">
+    <summary>Không kết nối được?</summary>
+    <p>Kiểm tra máy tính đã chạy chay_mobile.bat và điện thoại truy cập được mạng nội bộ. Nếu IP thay đổi, hãy quét lại mã QR.</p>
+    <p>Nếu trạm dùng chứng chỉ riêng, nhờ chủ quản kiểm tra chứng chỉ CA trên điện thoại.</p>
+  </details>
+</section>
+<div id="appScreen" hidden>
+  <div id="lost" class="notice" hidden>
+    <p>Mất kết nối. Đang thử lại tự động.</p>
+    <button id="offlineExit">Thoát phiên trên máy này</button>
+  </div>
+</div>
