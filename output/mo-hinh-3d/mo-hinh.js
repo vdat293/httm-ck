@@ -16,7 +16,7 @@ const groups = [
   ["Camera 1", "a9cfee", [-220, 246, -33], "Camera ở đầu trái băng tải, gắn trên khung ống trắng."],
   ["Camera 2", "a9cfee", [117, 303, -137], "Camera gần đầu gắp và các khay phân loại, gắn trên cột gỗ."],
   ["Cánh tay robot · 6 servo", "c2bddb", [124, 238, 99], "Sáu servo thể hiện các khớp xoay đế, vai, khuỷu, cổ tay, xoay đầu gắp và đóng mở kẹp."],
-  ["4 khay phân loại", "e4dcca", [238, 52, 50], "Khay F nằm dưới băng tải. Ba khay B, T, N nằm dọc mép phải, từ trước ra sau."],
+  ["4 khay phân loại", "e4dcca", [238, 48, 45], "Thùng lỗi đặt riêng trước băng tải. Tâm Bắc, Trung, Nam cách mép trước lần lượt 20,5 cm, 29 cm và 37,5 cm."],
   ["ESP32-S3 DevKit", "84d3ab", [-15, 53, 145], "Bộ điều khiển trung tâm, kết nối máy tính qua USB–UART."],
   ["PCA9685", "84d3ab", [17, 43, 208], "Mạch I²C 0x40, phát PWM 50 Hz cho 6 servo."],
   ["BTS7960", "82bcea", [-139, 54, 158], "Driver cầu H, điều khiển động cơ băng tải bằng PWM."],
@@ -277,40 +277,32 @@ const trayLetters = {
   T: ["11111", "00100", "00100", "00100", "00100", "00100", "00100"],
   N: ["10001", "11001", "11001", "10101", "10011", "10011", "10001"],
 };
-const trayCapacity = 4;
+const trayCapacity = 2;
+const widthMm = 70, depthMm = 50, heightMm = 30, wall = 2;
+const deckY = 18, trayFloor = deckY + wall;
+const deckDepth = 500, frontGap = 180, rearGap = 100;
+const trayGap = (deckDepth - frontGap - rearGap - 3 * depthMm) / 2;
+const firstZ = deckDepth / 2 - frontGap - depthMm / 2;
+const pitch = depthMm + trayGap;
 const trays = [
-  ["F", "Hàng lỗi", -63, 70, 82, 80],
-  ["B", "Bắc", 238, 70, 85, 92],
-  ["T", "Trung", 238, -40, 85, 92],
-  ["N", "Nam", 238, -150, 85, 92],
-].map(([letter, name, x, z, width, depth]) => ({letter, name, x, z, width, depth}));
+  ["F", "Hàng lỗi", -63, 70, "bd394c", 20],
+  ["B", "Bắc", 238, firstZ, "2465b6", 10],
+  ["T", "Trung", 238, firstZ - pitch, "06796c", 20],
+  ["N", "Nam", 238, firstZ - 2 * pitch, "bb6414", 30],
+].map(([letter, name, x, z, color, height]) => ({letter, name, x, z, color, height}));
 const trayByLetter = new Map(trays.map(tray => [tray.letter, tray]));
-for (const {letter, x, z, width, depth} of trays) {
-  const wall = "d4d6ce", rim = "e2e4dc";
-  const wallX = width / 2 - 2.5, wallZ = depth / 2 - 2.5;
-  box("afb2a8", [x, 20, z], [width, 4, depth]);
-  box("dadbd0", [x, 22, z], [width - 8, 1, depth - 8]);
+for (const {letter, x, z, color} of trays) {
+  const y = trayFloor + (heightMm - wall) / 2;
+  box("e9eef2", [x, deckY + wall / 2, z], [widthMm, wall, depthMm]);
   for (const side of [-1, 1]) {
-    box(wall, [x + side * wallX, 33, z], [5, 22, depth]);
-    box(wall, [x, 33, z + side * wallZ], [width - 10, 22, 5]);
-    box(rim, [x + side * wallX, 44, z], [5, 3, depth]);
-    box(rim, [x, 44, z + side * wallZ], [width - 10, 3, 5]);
+    box(color, [x + side * (widthMm - wall) / 2, y, z], [wall, heightMm - wall, depthMm - 2 * wall]);
+    box(color, [x, y, z + side * (depthMm - wall) / 2], [widthMm, heightMm - wall, wall]);
   }
-  for (let i = -32; i <= 32; i += 8) {
-    box("92968f", [x + i, 22.61, z], [.65, .23, depth - 10]);
-    for (const side of [-1, 1]) box("9a9f96", [x + i, 32, z + side * (wallZ - 2.65)], [1.2, 19, .3]);
-  }
-  const lastLine = depth >= 90 ? 36 : 32;
-  for (let i = -lastLine; i <= lastLine; i += 8) {
-    box("92968f", [x, 22.74, z + i], [width - 10, .23, .65]);
-    for (const side of [-1, 1]) box("9a9f96", [x + side * (wallX - 2.65), 32, z + i], [.3, 19, 1.2]);
-  }
-  box("f0eee3", [x, 23.6, z], [49, 1.4, 62]);
   for (const [row, pattern] of trayLetters[letter].entries()) {
     for (const run of pattern.matchAll(/1+/g)) {
       const width = run[0].length;
       const column = run.index + (width - 1) / 2;
-      box("25343b", [x + (column - 2) * 6, 24.42, z + (row - 3) * 6], [width * 6, .24, 6]);
+      box(color, [x + (column - 2) * 4, trayFloor + .01, z + (row - 3) * 4], [width * 4, .02, 4]);
     }
   }
 }
@@ -419,7 +411,7 @@ cable(wiringBlack, [[142, 96, -123], [151, 76, -127], [151, 31, -135], [83, 23, 
   [51, 22, -81], [36, 22, 45], [5, 27, 145], [-12, 31, 147]], 1.5);
 
 const feedX = -144, beltZ = -29, beltSurface = 65.1;
-const parcelHeight = 23;
+const parcelHeight = 20;
 const loadHeight = 175, beltHeight = beltSurface + parcelHeight / 2;
 const dropTime = .7, pauseUntil = .92, arrivalTime = 8.25;
 const pickup = [106, beltHeight, beltZ], restGrip = add(pickup, [0, 28, 0]);
@@ -488,20 +480,28 @@ function armTransforms(grip, closure) {
 
 const transferEnd = 7.4, releaseAt = 5.2, settleAt = 5.55;
 
+// Hai vị trí cùng tọa độ dọc, lệch tâm ngang 16 mm.
 function storedPosition(tray, slot) {
-  const x = tray.x + (slot % 2 ? 18 : -18);
-  const z = tray.z + (slot < 2 ? 16 : -16);
-  return [x, 24.54 + parcelHeight / 2, z];
+  return [tray.x + (slot ? 16 : -16), trayFloor + .02 + tray.height / 2, tray.z];
+}
+
+function parcelScale(tray) {
+  return [1, (tray?.height ?? parcelHeight) / parcelHeight, 1];
+}
+
+function onBelt(position, tray) {
+  return add(position, [0, ((tray?.height ?? parcelHeight) - parcelHeight) / 2, 0]);
 }
 
 function transferPose(tray, time, slot = 0) {
   const settled = storedPosition(tray, slot);
+  const grasp = onBelt(pickup, tray);
   const release = [settled[0], 77, settled[2]];
   const lifted = [pickup[0], 145, pickup[2]];
   const above = [release[0], tray.letter === "N" ? 110 : 120, release[2]];
   const pass = tray.letter === "F" ? [30, 155, 45] : [188, 158, tray.z * .31 - 18];
   const poses = [
-    [0, restGrip, 0], [.8, pickup, 0], [1.2, pickup, 1], [2.1, lifted, 1],
+    [0, restGrip, 0], [.8, grasp, 0], [1.2, grasp, 1], [2.1, lifted, 1],
     [3, pass, 1], [4.1, above, 1], [4.9, release, 1], [releaseAt, release, 0],
     [6, above, 0], [6.65, pass, 0], [transferEnd, restGrip, 0],
   ];
@@ -511,7 +511,7 @@ function transferPose(tray, time, slot = 0) {
   const [toTime, to, toClosure] = poses[last];
   const fraction = ease(Math.max(0, Math.min(1, (time - fromTime) / (toTime - fromTime))));
   const grip = blend(from, to, fraction);
-  let position = pickup;
+  let position = grasp;
   if (time >= releaseAt) {
     const fall = Math.min(1, (time - releaseAt) / (settleAt - releaseAt));
     position = blend(release, settled, fall ** 2);
@@ -554,15 +554,9 @@ const parcel = {
   meshes: new Map(),
 };
 group = parcel;
-box("b78048", [0, 0, 0], [34, parcelHeight, 31]);
-box("cc985c", [-8.5, 11.6, 0], [16.7, .2, 30.8]);
-box("cc985c", [8.5, 11.6, 0], [16.7, .2, 30.8]);
-box("dfaa6f", [0, 11.8, 0], [6.6, .22, 31]);
-box("daa875", [0, 5.75, 15.55], [6.6, 11.5, .14]);
-box("f1ebe0", [-9, 11.89, -3], [11.6, .2, 12]);
-for (const x of [-13, -11.8, -10.1, -8.1, -6.4, -5]) {
-  box("403b36", [x, 12, -4], [.65, .12, 7.5]);
-}
+box("b78048", [0, -.1, 0], [30, parcelHeight - .2, 30]);
+box("dfaa6f", [0, 9.85, 0], [30, .1, 30]);
+box("ffffff", [0, 9.95, 0], [30, .1, 30]);
 
 // Cùng quy ước với backend/app/ai/decoder.py. Tem vận đơn mẫu lấy từ sample_shipments.json.
 const qrZones = new Map([
@@ -639,7 +633,7 @@ function exportGlb() {
     asset: {version: "2.0", generator: "Mô hình trạm phân loại bưu kiện"},
     scene: 0, scenes: [{name: "Trạm phân loại bưu kiện", nodes: []}],
     nodes: [], meshes: [], materials: [], accessors: [], bufferViews: [], buffers: [],
-    extras: {baseWidthMm: 600, baseDepthMm: 500, dimensions: "Chỉ kích thước mặt đế lấy từ ảnh."},
+    extras: {baseWidthMm: 600, baseDepthMm: 500, traySizeMm: [widthMm, depthMm, heightMm], trayGapMm: trayGap, trays},
   };
   const chunks = [], materials = new Map();
   let binaryLength = 0;
@@ -694,13 +688,14 @@ function exportGlb() {
     return {name, samplers: [], channels: []};
   }
   function channel(animation, node, path, input, values) {
-    const options = path === "rotation" ? {type: "VEC4"} : {meters: true};
+    const options = path === "rotation" ? {type: "VEC4"} : {meters: path === "translation"};
     const sampler = animation.samplers.push({input, output: attribute(values.flat(), options), interpolation: "LINEAR"}) - 1;
     animation.channels.push({sampler, target: {node, path}});
   }
   const feed = clip("Thả bưu kiện và chuyển đến tay gắp");
   const feedTimes = attribute(parcelTrack.map(frame => frame.time), {type: "SCALAR", bounds: true});
   channel(feed, parcelNode, "translation", feedTimes, parcelTrack.map(frame => frame.position));
+  channel(feed, parcelNode, "scale", feedTimes, parcelTrack.map(() => parcelScale(null)));
   doc.animations = [feed];
   const sampleCount = Math.ceil(transferEnd * 30);
   const motionTimes = Array.from({length: sampleCount + 1}, (_, i) => transferEnd * i / sampleCount);
@@ -711,8 +706,9 @@ function exportGlb() {
     const feedFrames = parcelTrack.slice(0, -1);
     const parcelTimes = attribute([...feedFrames.map(frame => frame.time), ...transferTimes], {type: "SCALAR", bounds: true});
     channel(animation, parcelNode, "translation", parcelTimes, [
-      ...feedFrames.map(frame => frame.position), ...poses.map(pose => pose.position),
+      ...feedFrames.map(frame => onBelt(frame.position, tray)), ...poses.map(pose => pose.position),
     ]);
+    channel(animation, parcelNode, "scale", parcelTimes, [...feedFrames, ...poses].map(() => parcelScale(tray)));
     const armTimes = attribute([0, ...transferTimes], {type: "SCALAR", bounds: true});
     const frames = [rest, ...poses.map(pose => armTransforms(pose.grip, pose.closure))];
     for (const [index] of armParts.entries()) {
@@ -1088,14 +1084,21 @@ function viewer() {
     drawBuffer(floor, true, 0);
     buffers.forEach((buffer, index) => drawBuffer(buffer, false, selected < 0 || selected === index ? 0 : .32));
     const transfer = activeTray ? transferPose(activeTray, transferElapsed, activeSlot) : null;
+    function sizeParcel(tray) {
+      const [, sy] = parcelScale(tray);
+      gl.uniformMatrix3fv(uniforms.modelRotation, false, [1,0,0, 0,sy,0, 0,0,1]);
+    }
     for (const {tray, parcels} of inventory) {
+      sizeParcel(tray);
       for (let slot = 0; slot < parcels; slot++) {
         gl.uniform3fv(uniforms.modelOffset, storedPosition(tray, slot));
         drawBuffer(parcelBuffer, false, 0);
       }
     }
     if (!deposited) {
-      gl.uniform3fv(uniforms.modelOffset, transfer ? transfer.position : parcelPosition(elapsed));
+      const sample = activeTray ?? destination ?? (qrParcel && classifyQr(qrParcel).tray);
+      sizeParcel(sample);
+      gl.uniform3fv(uniforms.modelOffset, transfer ? transfer.position : onBelt(parcelPosition(elapsed), sample));
       drawBuffer(parcelBuffer, false, 0);
     }
     const arm = transfer ? armTransforms(transfer.grip, transfer.closure) : restArm;
@@ -1226,6 +1229,7 @@ function viewer() {
     button.addEventListener("click", () => {
       const tray = trayByLetter.get(button.dataset.tray);
       chooseTray(tray);
+      schedule();
       if (elapsed >= arrivalTime && !activeTray) {
         startTransfer(performance.now());
       } else if (startedAt === null) {

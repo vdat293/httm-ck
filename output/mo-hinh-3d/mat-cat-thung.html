@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="vi">
+<meta charset="utf-8">
+<title>Bản cắt 20 tấm cho 4 thùng phân loại</title>
+<style>
+@page {size:210mm 297mm;margin:0}
+body{margin:0;background:#dae4e9}
+svg{display:block;margin:0 auto;background:white;width:210mm;height:297mm;font-family:Arial,sans-serif;fill:#193647}
+svg+svg{break-before:page}
+@media screen{svg+svg{margin-top:6mm}}
+</style>
+<body>
+<script>
+const bins=[['BẮC','#2465b6'],['TRUNG','#06796c'],['NAM','#ad5206'],['HÀNG LỖI','#bd394c']]
+const parts=[['Đáy',70,50,48],['Mặt trước',70,28,109],['Mặt sau',70,28,148],['Mặt trái',46,28,187],['Mặt phải',46,28,226]]
+function text(x,y,t,size=3.5,weight=400,color='#193647',anchor='middle'){
+  return `<text x="${x}" y="${y}" text-anchor="${anchor}" font-size="${size}" font-weight="${weight}" fill="${color}">${t}</text>`
+}
+function path(d,stroke='#69818d',width=.2){
+  return `<path d="${d}" fill="none" stroke="${stroke}" stroke-width="${width}"/>`
+}
+function column(i,cx){
+  const [name,color]=bins[i]
+  let s=text(cx,34,name,5.2,700,color)
+  for(const [part,w,h,y] of parts){
+    const x=cx-w/2,mid=y+h/2
+    s+=`<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="none" stroke="black" stroke-width=".24"/>`
+    s+=path(`M${x} ${y-2}v-5m0 2.5h${w}m0 -2.5v5 M${x-2} ${y}h-5m2.5 0v${h}m-2.5 0h5`)
+    s+=`<rect x="${cx-6}" y="${y-8}" width="12" height="7" fill="white"/>`
+    s+=text(cx,y-3.3,w,3.6,700)
+    s+=`<g transform="translate(${x-4.5} ${mid}) rotate(-90)"><rect x="-5" y="-3" width="10" height="6" fill="white"/>${text(0,1.2,h,3.6,700)}</g>`
+    s+=text(cx,mid-3.8,name,3,700,color)+text(cx,mid+1.8,part,4.3,700)
+    s+=text(cx,mid+7.2,w+' × '+h+' mm',3.3)
+  }
+  return s
+}
+for(let page=0;page<2;page++){
+  let s=text(12,15,'Bản cắt từng mặt thùng',6.2,700,'#193647','start')
+  s+=text(198,14,'A4   /   1 : 1     •     '+(page+1)+' / 2',3.6,700,'#193647','end')
+  s+=text(12,22,'Tấm dày 2 mm    •    Kích thước ngoài 70 × 50 × 30 mm    •    Cắt theo khung đen, bỏ qua đường đo màu xám.',3.3,400,'#193647','start')
+  s+=path('M12 26H198 M105 30V255')
+  s+=column(2*page,59)+column(2*page+1,155)
+  s+=path('M12 260H198')
+  s+=text(12,267,'Đặt cả bốn thành lên trên đáy. Dán mặt trước và sau sát hai mép dài, rồi lắp hai mặt bên vào giữa.',3.45,700,'#193647','start')
+  s+=text(12,275,'In ở 100%, tắt tùy chọn co giãn theo trang.',3.5,400,'#193647','start')
+  s+=text(12,282,'Đo lại đoạn bên phải trước khi cắt.',3.5,400,'#193647','start')
+  s+=path('M145 278v6m0 -3h50m0 -3v6','#193647',.32)+text(170,277,'50 mm',3.6,700)
+  document.body.insertAdjacentHTML('beforeend',`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 210 297">${s}</svg>`)
+}
+</script>
+</body></html>
