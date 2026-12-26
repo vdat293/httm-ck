@@ -193,6 +193,10 @@ def test_detach_and_detach_train_endpoints(monkeypatch, tmp_path):
 
     r1 = client.get("/api/detach/live?slot=0&detector=background&confirm_reads=2").json()
     assert r1["objects"][0]["binding_state"] == "scanning" and r1["objects"][0]["confirm_count"] == 1
+    duplicate = client.get("/api/detach/snapshot?slot=0&detector=background").json()
+    assert duplicate["objects"][0]["binding_state"] == "scanning"
+    assert duplicate["objects"][0]["confirm_count"] == 1
+    camera.last_frame_ts[0] = time.time()
     r2 = client.get("/api/detach/snapshot?slot=0&detector=background&confirm_reads=2").json()
     assert r2["objects"][0]["binding_state"] == "locked" and r2["objects"][0]["zone"] == "NAM"
     assert client.post("/api/detach/rescan/1?slot=0").status_code == 200

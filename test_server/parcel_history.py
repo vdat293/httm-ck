@@ -102,6 +102,14 @@ class ParcelHistory:
                 VALUES(?,(SELECT parcel_id FROM station_scans WHERE event=?),?,?,?,'pending')""",
                 (attempt, event, code, zone, at))
 
+    def resolve_pick(self, attempt, event, code, zone):
+        """Bind a QR confirmed after lifting to the same, still-running attempt."""
+        with self.connection(True) as db:
+            db.execute("""UPDATE station_picks SET code=?, zone=?,
+                parcel_id=coalesce(parcel_id,(SELECT parcel_id FROM station_scans WHERE event=?))
+                WHERE attempt=? AND outcome='pending' AND (zone='PENDING' OR zone=?)""",
+                (code, zone, event, attempt, zone))
+
     def end_pick(self, attempt, outcome, at):
         with self.connection(True) as db:
             row = db.execute("""UPDATE station_picks SET outcome=?,finished=?

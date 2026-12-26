@@ -32,12 +32,12 @@
 #include "VisualGate.h"
 
 // ==================== 1. CẤU HÌNH PHẦN CỨNG ====================
-// Mô hình kẹp đen: SDA 8, SCL 9, kênh {0,1,2,3,7,5} (servo 4 đang cắm ở kênh 7).
+// Mô hình kẹp đen: SDA 8, SCL 9, kênh {0,1,2,3,5,4} (S4 xoay kẹp ở kênh 5, S5 đóng mở kẹp ở kênh 4).
 // Mô hình kẹp trắng: SDA 10, SCL 11, kênh {0,1,8,3,4,5}.
 #define SDA_PIN              8
 #define SCL_PIN              9
 #define PCA_ADDR             0x40
-#define SERVO_CHANNELS       {0, 1, 2, 3, 7, 5}
+#define SERVO_CHANNELS       {0, 1, 2, 3, 5, 4}
 
 // Góc HOME: {Base, Shoulder, Elbow, Wrist, Tool Rotate, Gripper}.
 // Lấy từ firmware cũ của mô hình kẹp đen.
@@ -117,15 +117,15 @@ bool     outputOn[SERVO_COUNT]      = {};
 uint8_t  pcaChannel[SERVO_COUNT]    = SERVO_CHANNELS;
 uint16_t homeDelayMs = 0;
 
-uint8_t  smoothSteps    = 18;
-uint8_t  smoothDelayMs  = 20;
+uint8_t  smoothSteps    = 22;
+uint8_t  smoothDelayMs  = 15;
 uint16_t stepPauseMs    = 120;
 
 const float JOINT_MAX_SPEED_DPS[SERVO_COUNT] = {
   80.0f, 45.0f, 45.0f, 70.0f, 100.0f, 55.0f
 };
-const uint16_t MIN_SCURVE_MOVE_MS = 320;
-const uint16_t MAX_SCURVE_MOVE_MS = 1800;
+const uint16_t MIN_SCURVE_MOVE_MS = 220;
+const uint16_t MAX_SCURVE_MOVE_MS = 2000;
 
 // ==================== 3. TRẠNG THÁI HỆ THỐNG & BĂNG TẢI ====================
 enum SystemState {
@@ -246,6 +246,14 @@ uint16_t angleToPulse(int angle, uint8_t servoId) {
   return (uint16_t)roundf(pulseUs * 4096.0f / periodUs);
 }
 
+uint16_t angleToPulseFloat(float angle, uint8_t servoId) {
+  angle = constrain(angle, 0.0f, 180.0f);
+  const float pulseUs = (float)SERVO_MIN_US[servoId] +
+                        (angle / 180.0f) * (float)(SERVO_MAX_US[servoId] - SERVO_MIN_US[servoId]);
+  const float periodUs = 1000000.0f / SERVO_FREQ;
+  return (uint16_t)roundf(pulseUs * 4096.0f / periodUs);
+}
+
 inline bool armPwmReady() {
   return pwmConfigured;
 }
@@ -264,7 +272,7 @@ inline float sCurve(float t) {
 
 bool writeServoPosition(uint8_t servoNum, float position) {
   uint16_t angle = (uint16_t)(position + 0.5f);
-  if (!pwmConfigured || pwm.setPWM(pcaChannel[servoNum], 0, angleToPulse(angle, servoNum)) != 0) {
+  if (!pwmConfigured || pwm.setPWM(pcaChannel[servoNum], 0, angleToPulseFloat(position, servoNum)) != 0) {
     pwmWriteFailed = true;
     errorMsg("ARM_PWM_WRITE");
     return false;
@@ -913,7 +921,7 @@ void handleSerialCommand(String cmd) {
     return;
   }
   if (cmd == "ARM:CAPS") {
-    sendMsg("ARM:CAPS:XYZ1");
+    sendMsg("ARM:CAPS:XYZ1:SMOOTH1");
     return;
   }
   if (cmd == "ARM:DIAG") {
@@ -951,6 +959,38 @@ void handleSerialCommand(String cmd) {
     }
     for (uint8_t i = 0; i < SERVO_COUNT; i++) runningSequence[0][i] = target[i];
     beginSequence(1, MOTION_ARM);
+    return;
+  }
+
+  if (cmd.startsWith("ARM:SMOOTH:")) {
+    if (sortArmed || scriptRunning || sysState != STATE_IDLE || belt.state != BELT_STOPPED) {
+      errorMsg("ARM_BUSY");
+      return;
+    }
+    if (!armPwmReady()) {
+      errorMsg("ARM_PWM_NOT_READY");
+      return;
+    }
+    if (!poseKnown()) {
+      errorMsg("ARM_POSE_UNKNOWN");
+      return;
+    }
+    String payload = cmd.substring(11);
+    uint8_t count = 0;
+    int start = 0;
+    while (true) {
+      int bar = payload.indexOf('|', start);
+      if (count == MAX_STEPS || !parsePose(
+          (bar == -1) ? payload.substring(start) : payload.substring(start, bar),
+          runningSequence[count])) {
+        errorMsg("ARM_INVALID_POSE");
+        return;
+      }
+      count++;
+      if (bar == -1) break;
+      start = bar + 1;
+    }
+    beginSequence(count, MOTION_ARM);
     return;
   }
 

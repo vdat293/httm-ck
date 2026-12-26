@@ -16,9 +16,8 @@ from backend.app.ai.decoder import (
     DecodedParcel,
     _load_obb_model,
     _obb_lock,
-    decode_image_codes,
 )
-from test_server.detail_qr import detail_codes
+from test_server.detail_qr import detail_codes, preview_codes as decode_image_codes
 from test_server.belt_detection import BeltVision, ParcelOBBLocator, belt_glare
 from test_server.picking import ZONES, PickSetup, PickVision
 
@@ -221,6 +220,8 @@ def _resolve_parcel_binding(parcel: dict[str, Any], bound_codes: list[tuple[Deco
         zone = "ERROR"
         zone_reason = "UNREADABLE"
         tracking = None
+    elif len({code.raw_payload for code, _ in bound_codes}) > 1:
+        zone, zone_reason, tracking = "ERROR", "CONFLICT_CODES", None
     elif len(zones) == 1 and len(unique_tracking) <= 1:
         zone = next(iter(zones))
         primary = bound_codes[0][0]
@@ -277,11 +278,11 @@ def _decode_parcel_roi(image: np.ndarray, parcel: dict[str, Any], detail=None) -
         if code.bbox:
             if not high_res:
                 code.bbox = [(px + left, py + top) for px, py in code.bbox]
-            score = _code_containment_score(code.bbox, parcel)
+            score = _code_containment_score(code.bbox, parcel, expand_px=0)
             if score < 0.35:
                 continue
         else:
-            score = 0.65
+            continue
         matches.append((code, score))
     return matches
 
@@ -343,6 +344,7 @@ class _TrackRecord:
     codes: list[dict[str, Any]] = field(default_factory=list)
     code_rel_offsets: list[dict[str, Any]] = field(default_factory=list)
     bound_at: float | None = None
+    last_decode: float | None = None
 
 
 class ParcelTracker:
@@ -384,6 +386,7 @@ class ParcelTracker:
             rec.codes = []
             rec.code_rel_offsets = []
             rec.bound_at = None
+            rec.last_decode = None
             return True
 
     def associate(
@@ -483,11 +486,22 @@ class ParcelTracker:
         with self._lock:
             if rec.binding_state != "scanning" or resolved is None:
                 return
+            if rec.last_decode is not None and now <= rec.last_decode:
+                return
+            rec.last_decode = now
             rec.decode_attempts += 1
+            if resolved.get("zone_reason") == "CONFLICT_CODES":
+                rec.binding_state, rec.zone, rec.zone_reason = "failed", "ERROR", "CONFLICT_CODES"
+                rec.tracking_code, rec.codes, rec.shipment = None, [], {}
+                return
 
             if resolved.get("code_bound"):
                 primary_payload = resolved["codes"][0]["payload"] if resolved.get("codes") else None
                 sig = (resolved["zone"], resolved.get("tracking_code"), primary_payload)
+                if rec.votes and sig not in rec.votes:
+                    rec.binding_state, rec.zone, rec.zone_reason = "failed", "ERROR", "CONFLICT_CODES"
+                    rec.tracking_code, rec.codes, rec.shipment = None, [], {}
+                    return
                 rec.votes[sig] = rec.votes.get(sig, 0) + 1
                 votes_now = rec.votes[sig]
                 if votes_now >= rec.confirm_count:
@@ -502,13 +516,10 @@ class ParcelTracker:
                 if votes_now >= req_confirm:
                     rec.binding_state = "locked"
             if rec.binding_state == "scanning" and rec.decode_attempts >= req_attempts:
-                if rec.confirm_count >= 1 and rec.zone_reason.startswith("DECODED_"):
-                    # Preserve a clean single read obtained within the attempt budget instead of discarding it.
-                    rec.binding_state = "locked"
-                else:
-                    rec.binding_state = "failed"
-                    rec.zone = "ERROR"
-                    rec.zone_reason = resolved.get("zone_reason", "UNREADABLE")
+                rec.binding_state = "failed"
+                rec.zone = "ERROR"
+                rec.zone_reason = "UNCONFIRMED" if rec.confirm_count else resolved.get("zone_reason", "UNREADABLE")
+                rec.tracking_code, rec.codes, rec.shipment = None, [], {}
 
     def materialize(
         self,
@@ -560,7 +571,7 @@ class ParcelTracker:
                 "shipment": dict(rec.shipment),
                 "codes": list(rec.codes),
                 "live_code_boxes": display_boxes,
-                "code_bound": rec.zone_reason.startswith("DECODED_"),
+                "code_bound": rec.binding_state == "locked",
                 "bound_at": rec.bound_at,
             }
 
@@ -616,12 +627,13 @@ def analyze_detach_frame(
     detail: bytes | None = None,
     min_confidence: float = 0.,
     line_scan: bool = False,
+    frame_time: float | None = None,
     confirm_reads: int | None = None,
     max_attempts: int | None = None,
 ) -> dict[str, Any]:
     """Detect parcels, track live QR/barcode boxes, and run bounded decode only until locked."""
     h, w = image.shape[:2]
-    now = time.time()
+    now = time.time() if frame_time is None else frame_time
     t0 = time.perf_counter()
 
     parcels = _detect_parcels(

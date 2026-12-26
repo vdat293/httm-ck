@@ -273,6 +273,26 @@ def validate_cylinder(target, image):
     return {}
 
 
+BOX_GROUP = "Hộp IR"
+
+
+def match_box(target, points):
+    """Position comparison only. Never used as permission to move the arm."""
+    if (target.get("status") != "located" or len(target.get("objects", [])) != 1
+            or target.get("confidence", 0) < .8 or target.get("parcel_class") != "parcel_ok"):
+        return {"message": "Cần một kiện rõ và trọn vẹn để đối chiếu mẫu hộp."}
+    trials = [p for p in points if (p.get("trial") or {}).get("source") == "manual_box"
+              and p["trial"].get("lift_observed") is True]
+    if not trials:
+        return {"message": "Chưa có mẫu nâng hộp."}
+    center = target["center_px"]
+    point = min(trials, key=lambda p: math.dist(center, p["center_px"]))
+    delta = np.subtract(point["center_px"], center)
+    distance = float(np.linalg.norm(delta))
+    return dict(center_px=center, sample=point["id"], offset=round(distance, 1),
+                dx=round(float(delta[0])), dy=round(float(delta[1])), close=distance <= MAX_OFFSET)
+
+
 def match_trial(target, image, points):
     problem = validate_cylinder(target, image)
     if problem:

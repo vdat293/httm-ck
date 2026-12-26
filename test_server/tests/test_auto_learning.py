@@ -136,7 +136,7 @@ def test_active_controller_verifies_new_pose_before_reusing_it(training, monkeyp
     phase = ["before"]
     ctrl.frame = lambda: (frames[phase[0]], time.time())
     monkeypatch.setattr(vision, "locate", lambda _: dict(status="located", center_px=[320,190], parcel=[]))
-    monkeypatch.setattr(pc, "read_zone", lambda *args:"NAM")
+    monkeypatch.setattr(pc, "read_zone", lambda *args:("NAM", "NAM-001"))
     steps = vision.steps({"center_px":[320,190]}, "NAM")
     sent = []
     step = [3]
@@ -478,7 +478,7 @@ def test_review_pause_holds_belt_until_operator_rates_and_only_saves_good(traini
     assert len(points(store)) == 3
     assert r1["next_prediction"]["method"] == "review_tuned"
     assert r1["next_prediction"]["pose"] != base_pose
-    assert sent[-2:] == ["BELT:SPEED:75", "SORT:IR:" + ",".join(map(str, ctrl.vision.HOME))]
+    assert sent[-2:] == ["BELT:SPEED:70", "SORT:IR:" + ",".join(map(str, ctrl.vision.HOME))]
     assert ctrl.state == "arming"
     ctrl.on_serial("SORT:READY")
     assert ctrl.state == "waiting"
@@ -517,7 +517,7 @@ def test_miss_marks_interpolation_wrong_and_auto_retries_at_new_position(trainin
     # 1. Interpolation was recorded as failed (-1) -> next prediction at same spot auto-adjusts ±1-2°!
     assert ctrl.active and ctrl.consecutive_misses == 1
     assert ctrl.state == "arming"
-    assert sent[-2:] == ["BELT:SPEED:75", "SORT:IR:" + ",".join(map(str, ctrl.vision.HOME))]
+    assert sent[-2:] == ["BELT:SPEED:70", "SORT:IR:" + ",".join(map(str, ctrl.vision.HOME))]
     recheck_same = ctrl.vision.check_position({"center_px": [320, 190]})
     assert recheck_same["method"] == "miss_tuned" and recheck_same["pose"] != base_pose
 

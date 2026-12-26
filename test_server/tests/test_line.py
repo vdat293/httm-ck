@@ -137,8 +137,8 @@ def test_main_auto_waits_for_esp_ir_ack_before_each_pick(monkeypatch):
     monkeypatch.setattr(server,"line_pick_config",lambda slot:vision)
     monkeypatch.setattr(pc,"SETTLE_SECONDS",.01)
     monkeypatch.setattr(batch_scan,"analyze_detach_frame",lambda *a,**k:dict(frame_size=[640,480],objects=[]))
-    zones = iter(["ERROR","NAM","NAM"])
-    def read(vision,image,contour,detail):
+    zones = iter([None] + [("NAM", "NAM-001")] * 4)
+    def read(image,contour,detail):
         assert detail == b"hd" and controller.state == "locating"
         return next(zones)
     monkeypatch.setattr(pc,"read_zone",read)
@@ -153,9 +153,9 @@ def test_main_auto_waits_for_esp_ir_ack_before_each_pick(monkeypatch):
         await server.line_observe(0)
         assert scan.active and not sent
         await server.line_start(0)
-        assert sent[:2] == ["BELT:SPEED:75", "SORT:IR:77,77,100,78,90,90"]
+        assert sent[:2] == ["BELT:SPEED:70", "SORT:IR:77,77,100,78,90,90"]
         controller.on_serial("SORT:READY")
-        assert "75%" in controller.message and "75%" in vision.description
+        assert "70%" in controller.message and "70%" in vision.description
         for n in (1,2):
             position[0] = 308
             controller.on_serial("SENSOR:BLOCK")
@@ -303,7 +303,7 @@ def test_taught_one_cycle_previews_and_executes_once_without_belt(monkeypatch):
     monkeypatch.setattr(server, "TeachStore", lambda _: Mock())
     monkeypatch.setattr(server, "TaughtLine", Mock(return_value=vision, HOME=vision.HOME))
     monkeypatch.setattr(vision, "locate", lambda image:dict(status="located", center_px=[308,190], parcel=[]))
-    monkeypatch.setattr(server, "read_zone", lambda *args:"NAM")
+    monkeypatch.setattr(server, "read_zone", lambda *args:("NAM", "NAM-001"))
     move = AsyncMock()
     monkeypatch.setattr(server, "move_arm_smoothly", move)
     client = TestClient(server._station)
@@ -388,7 +388,7 @@ def test_auto_picks_in_place_twice_without_adjustment_or_restart(monkeypatch):
     jpeg = cv2.imencode(".jpg", np.zeros((480,640,3),np.uint8))[1].tobytes()
     ctrl = pc.PickController(lambda cmd: sent.append(cmd) or True,lambda:True,
                              lambda:"usb",lambda:(jpeg,time.time()))
-    monkeypatch.setattr(pc,"read_zone",lambda *a:"NAM")
+    monkeypatch.setattr(pc,"read_zone",lambda *a:("NAM", "NAM-001"))
     async def exercise():
         ctrl.start(vision)
         ctrl.on_serial("SORT:READY")
@@ -422,7 +422,7 @@ def test_auto_realigns_after_vibration_and_averages_only_new_stable_frames(monke
             return dict(status="scene_changed",message="Rung")
         return dict(status="located",center_px=[x,150],parcel=[])
     monkeypatch.setattr(vision,"locate",locate)
-    monkeypatch.setattr(pc,"read_zone",lambda *a:"NAM")
+    monkeypatch.setattr(pc,"read_zone",lambda *a:("NAM", "NAM-001"))
     async def exercise():
         ctrl.start(vision)
         ctrl.on_serial("SORT:READY")
@@ -598,3 +598,44 @@ def test_startup_wait_only_connects_the_pinned_controller_once(monkeypatch):
         asyncio.run(server.poll_serial_status(uart.port))
     uart.connect.assert_called_once_with(uart.port)
     assert [c.args[0] for c in uart.send.call_args_list] == ["STOP", "BELT:STATUS"]
+
+
+def test_auto_rejects_different_codes_even_for_same_zone(monkeypatch):
+    from test_server import pick_controller as pc
+    vision = _cylinder_map()
+    sent = []
+    jpeg = cv2.imencode(".jpg", np.zeros((480, 640, 3), np.uint8))[1].tobytes()
+    ctrl = pc.PickController(lambda cmd: sent.append(cmd) or True, lambda: True,
+                             lambda: "usb", lambda: (jpeg, time.time()))
+    readings = iter([("BAC", "BAC-001"), ("BAC", "BAC-002")])
+    monkeypatch.setattr(pc, "read_zone", lambda *args: next(readings))
+    monkeypatch.setattr(vision, "locate", lambda image: dict(status="located", center_px=[384, 192], parcel=[]))
+
+    async def exercise():
+        ctrl.start(vision)
+        ctrl.on_serial("SORT:READY")
+        ctrl.on_serial("SORT:HELD_IR")
+        await asyncio.wait_for(ctrl.worker, 2)
+        assert ctrl.state == "fault" and "không trùng" in ctrl.message
+        assert not any(cmd.startswith(("SORT:PICK", "SORT:GUIDE")) for cmd in sent)
+
+    asyncio.run(exercise())
+
+
+def test_ir_trial_stops_without_picking_or_rearming():
+    from test_server import pick_controller as pc
+    sent = []
+    ctrl = pc.PickController(lambda cmd: sent.append(cmd) or True, lambda: True,
+                             lambda: "usb", lambda: (None, time.time()))
+
+    async def exercise():
+        ctrl.start(_trial_line(), use_ir=True, ir_trial=True)
+        ctrl.on_serial("SORT:READY")
+        assert 0 < ctrl.deadline - time.monotonic() <= 10
+        ctrl.on_serial("SORT:HELD_IR")
+        ctrl.on_serial("DETECT")
+        ctrl.on_serial("SORT:HELD_IR")
+        assert ctrl.state == "holding" and not ctrl.active and ctrl.worker is None
+        assert sent == ["BELT:SPEED:70", "SORT:IR:77,77,100,78,90,90", "STOP"]
+
+    asyncio.run(exercise())

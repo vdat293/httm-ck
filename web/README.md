@@ -10,6 +10,10 @@ Chuẩn bị môi trường Python của trạm, Node.js và npm. Bản này đ�
 2. Khi FastAPI khởi động xong, làm theo [hướng dẫn chứng chỉ và tài khoản](../mobile/README.md) rồi [đăng nhập](https://127.0.0.1:8099/mobile/). Chủ quản và quản lý chọn **Vận hành tay gắp**. Nhân viên có quyền xem trạng thái và lịch sử. Nếu có đặt `TEST_SERVER_PORT`, dùng cổng đã chọn.
 3. Để giám sát từ điện thoại, dùng [chế độ di động](../mobile/README.md). Chỉ chạy một tiến trình điều khiển thiết bị tại một thời điểm.
 
+## Đồng bộ Hộp IR
+
+Trên Camera 1, tài khoản chủ quản có thể chọn [Hộp IR và cách xử lý QR](../test_server/DEEPSEEK.md) hoặc cấu hình gắp đã dạy trước đây. Ứng dụng điện thoại dùng chế độ nâng đọc lại khi chọn Hộp IR. Tài khoản quản lý giữ quyền chạy cấu hình cũ và dừng hệ thống. Cả web và điện thoại dùng chung API của trạm, nhật ký quét và lịch sử gắp. Không chạy đồng thời một tiến trình khác giữ cổng ESP32.
+
 ## Các trang
 
 | Đường dẫn | Chức năng | Mã nguồn |

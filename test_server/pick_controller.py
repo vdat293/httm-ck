@@ -10,11 +10,14 @@ from collections import deque
 from collections.abc import Callable
 
 import cv2
+import numpy as np
 
+from backend.app.ai.decoder import parse_parcel_payload
 from test_server.auto_learning import AutoTrial
+from test_server.box_line import BoxLine, DifficultAngleError
 from test_server.visual_gate import SETTLE, VisualCheck
 from test_server.belt_detection import BeltVision
-from test_server.detail_qr import detail_codes
+from test_server.detail_qr import detail_codes, preview_codes
 from test_server.taught_line import AUTO_BELT_SPEED_PCT, TaughtLine
 from test_server.pick_samples import SamplePickVision
 from test_server.picking import PickVision, decode_jpeg, stable_target
@@ -40,20 +43,30 @@ VISION_ERRORS = {
 }
 
 
-def read_zone(vision, image, contour, detail, identity=None):
-    if detail:
-        x,y,w,h = cv2.boundingRect(contour)
-        bounds = (max(x-18,0),max(y-18,0),min(x+w+18,image.shape[1]),min(y+h+18,image.shape[0]))
-        codes = detail_codes(detail, image.shape[1::-1], bounds)
-        inside = [code for code in codes if cv2.pointPolygonTest(
-            contour, tuple(sum(pt[i] for pt in code.bbox)/4 for i in (0,1)), False) >= 0]
-        if inside:
-            if identity is not None and len({c.raw_payload for c in inside}) == 1:
-                identity["code"] = inside[0].tracking_code
-            return inside[0].zone if len({c.raw_payload for c in inside}) == 1 else "ERROR"
-    if identity is not None and vision.zone_for is PickVision.zone_for:
-        return vision.zone_for(image, contour, identity)
-    return vision.zone_for(image, contour)
+def read_zone(image, contour, detail, channels_only=False) -> tuple[str, str] | None:
+    """One exposure, one identity. Never treat variants of one image as votes."""
+    x, y, w, h = cv2.boundingRect(contour)
+    left, top = max(x - 18, 0), max(y - 18, 0)
+    right, bottom = min(x + w + 18, image.shape[1]), min(y + h + 18, image.shape[0])
+    codes = detail_codes(detail, image.shape[1::-1], (left, top, right, bottom)) if detail else []
+    if not codes:
+        codes = preview_codes(image[top:bottom, left:right], channels_only=channels_only)
+        for code in codes:
+            if code.bbox:
+                code.bbox = [(px + left, py + top) for px, py in code.bbox]
+    matches = set()
+    for code in codes:
+        if not code.bbox or not code.raw_payload:
+            continue
+        center = tuple(sum(pt[i] for pt in code.bbox) / len(code.bbox) for i in (0, 1))
+        if cv2.pointPolygonTest(contour, center, False) >= 0:
+            matches.add((code.zone, code.raw_payload))
+    if len(matches) > 1:
+        raise ValueError("Nhiều mã khác nhau trên cùng kiện. Dừng để kiểm tra tem.")
+    if not matches:
+        return None
+    match = matches.pop()
+    return match if match[0] in ("BAC", "TRUNG", "NAM") else None
 
 
 class PickController:
@@ -73,13 +86,14 @@ class PickController:
         self.state = "idle"
         self.message = "Đang chờ bật chế độ tự động."
         self.target = None
-        self.vision: PickVision | SamplePickVision | TaughtLine | None = None
+        self.vision: PickVision | SamplePickVision | TaughtLine | BoxLine | None = None
         self.heartbeat: asyncio.Task | None = None
         self.worker: asyncio.Task | None = None
         self.watcher: asyncio.Task | None = None
         self.camera_trial = False
         self.use_ir = False
         self.guided = False
+        self.ir_trial = False
         self.review_pause = False
         self.auto_retry_miss = False
         self.consecutive_misses = 0
@@ -102,12 +116,15 @@ class PickController:
             "consecutive_misses": self.consecutive_misses,
         }
 
-    def start(self, vision: PickVision | SamplePickVision | TaughtLine, *, use_ir=False,
-              review_pause=False, auto_retry_miss=False, guided=False) -> None:
+    def start(self, vision: PickVision | SamplePickVision | TaughtLine | BoxLine, *, use_ir=False,
+              review_pause=False, auto_retry_miss=False, guided=False, ir_trial=False) -> None:
         if self.active:
             raise ValueError("Chế độ tự động đang chạy.")
         if guided and (not isinstance(vision, TaughtLine) or not vision.store or not review_pause):
             raise ValueError("Kiểm tra trước kẹp cần bộ mẫu và chế độ chờ đánh giá.")
+        if ir_trial and (not use_ir or guided):
+            raise ValueError("Chạy thử IR chỉ được cấp vật và dừng.")
+        self.ir_trial = ir_trial
         self.guided = guided
         self.completed = self.learned = self.consecutive_misses = 0
         self.vision = vision
@@ -143,7 +160,7 @@ class PickController:
             self.report(text)
 
     def _resume_ir_cycle(self, message: str) -> bool:
-        if not isinstance(self.vision, TaughtLine) or not self.use_ir:
+        if not isinstance(self.vision, (TaughtLine, BoxLine)) or not self.use_ir:
             return False
         if not self.connected() or self.camera_uid() != self.vision.setup.camera_uid:
             self.stop("Mất kết nối ESP32 hoặc camera đã đổi.")
@@ -160,6 +177,12 @@ class PickController:
         self.pending_review = None
         self._pending_trial = None
         self.target = None
+        if isinstance(self.vision, BoxLine):
+            if self.vision.advice_task is not None:
+                if not self.vision.advice_task.done():
+                    self.vision.advice_task.cancel()
+                self.vision.advice_task = None
+            self.vision.last_lift_qr = None
         self.state, self.message = "arming", message
         self.deadline = time.monotonic() + 3
         transit = ",".join(map(str, self.vision.setup.poses["transit"]))
@@ -274,6 +297,21 @@ class PickController:
             "next_prediction": next_prediction,
             "resumed": resumed,
         }
+
+    def _begin_pick(self, reading, zone, stamp, *, box=False, center=None):
+        if self.event_sink:
+            code = parse_parcel_payload(reading[1]).tracking_code if reading else None
+            self.event_id = self.learning.key if self.learning else uuid.uuid4().hex
+            if box:
+                self.event_sink("begin_box", self.event_id, code, zone or "PENDING", stamp, center)
+            else:
+                self.event_sink("begin_pick", self.event_id, code, zone, stamp)
+
+    def _resolve_pick(self, reading, zone):
+        if self.event_id and self.event_sink:
+            parcel = parse_parcel_payload(reading[1] if reading else None)
+            self.event_sink("resolve_pick", self.event_id, parcel.tracking_code, zone, time.time(),
+                            parcel.shipment_details())
 
     def _finish_pick(self, outcome):
         if self.event_id and self.event_sink:
@@ -422,9 +460,12 @@ class PickController:
             self._finish_pick("interrupted")
         elif self.state == "locating" and isinstance(self.vision, TaughtLine):
             self._record_result(False, fault or "Đã dừng trước khi gắp.")
+        if isinstance(self.vision, BoxLine) and self.vision.advice_task is not None:
+            self.vision.advice_task.cancel()
         self.vision = None
         self.use_ir = False
         self.guided = False
+        self.ir_trial = False
         self.review_pause = False
         self.auto_retry_miss = False
         self.consecutive_misses = 0
@@ -464,13 +505,21 @@ class PickController:
     async def keep_alive(self):
         while self.active:
             await asyncio.sleep(1)
-            if (self.use_ir or self.state in {"picking", "arming"}) and self.vision and (self.camera_uid() != self.vision.setup.camera_uid or
+            never_stop_box = isinstance(self.vision, BoxLine) and getattr(self.vision, "continuous", True)
+            if not self.connected() or not self.send("SORT:PING"):
+                self.stop("Mất liên lạc với ESP32.")
+            elif never_stop_box:
+                # Continuous BoxLine Auto only stops on manual Stop / E-stop or ESP32 disconnect.
+                if self.state == "box_hold" and self.deadline and time.monotonic() >= self.deadline:
+                    self.deadline = time.monotonic() + 2
+                    self.send("STOP")
+                continue
+            elif (self.use_ir or self.state in {"picking", "arming"}) and self.vision and (self.camera_uid() != self.vision.setup.camera_uid or
                                 time.time() - self.frame()[1] > CAMERA_MAX_AGE):
                 self.stop("Camera gắp mất ảnh hoặc đã thay đổi.")
-            elif not self.connected() or not self.send("SORT:PING"):
-                self.stop("Mất liên lạc với ESP32.")
             elif self.deadline and time.monotonic() >= self.deadline:
-                self.stop("ESP32 chưa xác nhận chu trình. Đã yêu cầu dừng.")
+                self.stop("Hết 10 giây chưa thấy vật qua IR. Đã yêu cầu dừng." if self.state == "waiting" and (self.ir_trial or isinstance(self.vision, BoxLine))
+                          else "ESP32 chưa xác nhận chu trình. Đã yêu cầu dừng.")
 
     def on_serial(self, line: str) -> None:
         if not self.active:
@@ -493,6 +542,13 @@ class PickController:
                 self.stop(send_stop=False)
                 self.state, self.message = "holding", f"{reason} ESP32 xác nhận băng chuyền đã dừng."
                 return
+        if self.state == "box_hold" and line == "LOG:EMERGENCY_STOP":
+            # The IR controller has released the belt and acknowledged our STOP.
+            self.state = "locating"
+            self.message = "IR đã dừng băng. Đang đối chiếu hộp và QR."
+            self.deadline = 0 if getattr(self.vision, "continuous", True) else time.monotonic() + 12
+            self.worker = asyncio.create_task(self.locate_and_pick(self.vision))
+            return
         if line == "DETECT" and self.state in {"trial", "waiting"}:
             # Older firmware can stop its motor locally on IR before the web acts.
             self.stop("ESP32 đã gửi DETECT trước khi Camera 1 yêu cầu dừng. Kiểm tra phiên bản firmware.",
@@ -520,6 +576,12 @@ class PickController:
             )
             return
         if line.startswith("ERROR:"):
+            if (isinstance(self.vision, BoxLine) and getattr(self.vision, "continuous", True)
+                    and line not in {"ERROR:BELT_STALL", "ERROR:SORT_LINK_LOST", "ERROR:UNKNOWN_CMD:SORT:IR"}):
+                if self.report:
+                    self.report(f"ESP32 báo {line} · không tự dừng Auto, tự khởi động lại chu trình IR.")
+                self._resume_ir_cycle(f"Bỏ qua {line} · đang tiếp tục chạy Auto…")
+                return
             reasons = {
                 "ERROR:VISION_TIMEOUT": "ESP32 đã dừng vì quá hạn chờ kiểm tra kẹp.",
                 "ERROR:VISION_SEQUENCE": "Chuỗi hạ kẹp không hợp lệ. Đã dừng.",
@@ -539,7 +601,8 @@ class PickController:
             self.stop("ESP32 đã khởi động lại hoặc nhận lệnh dừng.", send_stop=line == "READY")
         elif line == "SORT:READY" and self.state == "arming":
             self.state = "waiting"
-            self.deadline = 0
+            single_box = isinstance(self.vision, BoxLine) and not getattr(self.vision, "continuous", True)
+            self.deadline = time.monotonic() + 10 if self.ir_trial or single_box else 0
             if self.use_ir:
                 self.message = f"Băng đang chạy ở mức {AUTO_BELT_SPEED_PCT}%. Chờ cảm biến IR."
             else:
@@ -547,7 +610,21 @@ class PickController:
                 self.watcher = asyncio.create_task(self.watch_camera())
         elif ((self.use_ir and line == "SORT:HELD_IR" and self.state == "waiting")
               or (not self.use_ir and line == "SORT:HELD_CAMERA" and self.state == "requesting_hold")):
+            if self.ir_trial:
+                if self.stop():
+                    self.state, self.message = "holding", "IR đã dừng băng. Chưa gửi lệnh gắp."
+                else:
+                    self.state, self.message = "fault", "Mất kết nối khi dừng thử IR."
+                return
             self.held_at, self.qr_ms = time.monotonic(), None
+            if isinstance(self.vision, BoxLine):
+                if getattr(self.vision, "on_cycle_start", None):
+                    self.vision.on_cycle_start()
+                self.state, self.deadline = "box_hold", time.monotonic() + 2
+                self.message = "Chờ ESP32 xác nhận đã ngắt cấp băng."
+                if not self.send("STOP"):
+                    self.stop("Không xác nhận được dừng băng.")
+                return
             if self.watcher is not None:
                 self.watcher.cancel()
             self.state, self.message = "locating", "Băng chuyền đã dừng. Đang định vị vật."
@@ -555,7 +632,7 @@ class PickController:
                 self.message = "IR đã dừng băng. Đang đọc QR và kiểm tra vị trí."
             self.deadline = time.monotonic() + 12
             self.worker = asyncio.create_task(self.locate_and_pick(self.vision))
-        elif line == "SORT:DONE" and self.state == "picking":
+        elif line == "SORT:DONE" and self.state == "picking" and not isinstance(self.vision, BoxLine):
             outcome, trial = self._end_learning()
             self.worker = None
             if trial is None:
@@ -637,14 +714,88 @@ class PickController:
             self.stop("Lỗi theo dõi Camera 1. Đã yêu cầu dừng băng chuyền.")
             logger.exception("Camera stop monitoring failed")
 
-    async def locate_and_pick(self, vision: PickVision | SamplePickVision | TaughtLine):
+    async def _execute_box(self, vision: BoxLine, found, image, plan, center, zone, *, belt_reading=None):
+        if plan["method"] == "segment":
+            vision.diagnose("position", found)
+        if plan.get("difficult_angle_diag") and getattr(vision, "on_difficult_angle", None):
+            diag = plan["difficult_angle_diag"]
+            vision.on_difficult_angle(vision, DifficultAngleError(diag["message"], diag), found)
+        self.target = dict(center_px=center, zone=zone, method=plan["method"], lift_qr=vision.lift_qr)
+        self.state, self.deadline = "picking", time.monotonic() + 90
+        vision.lifted_reading = None
+        raw_center = found.get("grasp_center_px")
+        if raw_center is None and found.get("raw") is not None:
+            raw_center = np.asarray(found["raw"]).reshape(-1, 2).mean(axis=0).tolist()
+        self._begin_pick(belt_reading, zone, time.time(), box=True,
+                         center=None if found.get("belt_only_fallback") else raw_center)
+        attempt = self.event_id
+        try:
+            if vision.lift_qr == "off":
+                resolved = await vision.execute(self, vision, found, image, plan, zone)
+            else:
+                resolved = await vision.execute(self, vision, found, image, plan, zone, belt_reading=belt_reading)
+        except asyncio.CancelledError:
+            if self.event_id == attempt:
+                self._finish_pick("interrupted")
+            raise
+        except Exception:
+            if self.event_id == attempt:
+                self._finish_pick("failed")
+            raise
+        final_zone = resolved or zone
+        if self.vision is vision:
+            if isinstance(self.target, dict):
+                self.target["zone"] = final_zone
+            if final_zone in {"BAC", "TRUNG", "NAM", "ERR"}:
+                self._resolve_pick(belt_reading or vision.lifted_reading, final_zone)
+            self._finish_pick("failed" if final_zone == "RETRY" else "success")
+            if final_zone == "RETRY":
+                retry_msg = "Chưa nhấc được hộp lên khỏi băng · tay đã về HOME, tự động chạy tiếp Auto."
+                if self.report:
+                    self.report(retry_msg)
+                self._resume_ir_cycle(retry_msg)
+                return
+            self.completed += 1
+            if getattr(vision, "continuous", True):
+                done_msg = f"Đã mở kẹp tại khay {final_zone} và về HOME (lượt #{self.completed}). Đang tiếp tục Auto chờ kiện tiếp theo."
+                if self.report:
+                    self.report(done_msg)
+                self._resume_ir_cycle(done_msg)
+                return
+            self.stop(send_stop=False)
+            self.state = "finished"
+            self.message = f"Đã mở kẹp tại khay {final_zone} và về HOME. Băng đã dừng."
+            if self.report:
+                self.report(self.message)
+
+    async def locate_and_pick(self, vision: PickVision | SamplePickVision | TaughtLine | BoxLine):
         try:
             # Let the conveyor coast to rest and require two independent post-stop frames.
             settle = time.time() + (.14 if self.use_ir else SETTLE_SECONDS)
-            deadline = time.monotonic() + LOCATE_TIMEOUT_SECONDS
+            deadline = time.monotonic() + (9 if isinstance(vision, BoxLine) else LOCATE_TIMEOUT_SECONDS)
+            ir_fallback_at = time.monotonic() + 3.5 if (isinstance(vision, BoxLine) and getattr(vision, "continuous", True)) else None
             previous = None
+            candidate = None
+            stable_since = None
+            stable_frames = 0
             last_frame_time = settle
+            misses = 0
+            multi_hits = 0
+            last_image = None
+            last_belt = None
             problem = "Camera chưa có khung hình mới sau khi dừng."
+
+            def _grasp_raw_center(prev_f, curr_f, avg_center):
+                if curr_f.get("grasp_center_px") is not None:
+                    if prev_f and prev_f.get("grasp_center_px") is not None:
+                        return [(a + b) / 2 for a, b in zip(prev_f["grasp_center_px"], curr_f["grasp_center_px"])]
+                    return list(curr_f["grasp_center_px"])
+                if not curr_f.get("aligned", True):
+                    return avg_center
+                return (
+                    np.asarray(curr_f["raw"], float).mean(axis=0).tolist()
+                    if curr_f.get("raw") is not None else avg_center
+                )
             while time.monotonic() < deadline:
                 await asyncio.sleep(.025 if self.use_ir else .08)
                 if self.camera_uid() != vision.setup.camera_uid:
@@ -652,103 +803,330 @@ class PickController:
                     return
                 jpeg, frame_time, *detail = self.frame()
                 if jpeg is None or time.time()-frame_time > CAMERA_MAX_AGE:
+                    if isinstance(vision, BoxLine) and getattr(vision, "continuous", True):
+                        problem = self.message = "Đang chờ khung hình mới từ Camera 1…"
+                        continue
                     self.stop("Camera không có ảnh mới sau khi dừng băng.")
                     return
                 if frame_time < last_frame_time + (.065 if self.use_ir else .12):
                     continue
                 last_frame_time = frame_time
                 image = await asyncio.to_thread(decode_jpeg, jpeg)
+                last_image = image
                 found = await asyncio.to_thread(vision.locate, image)
-                if isinstance(vision, TaughtLine) and vision.ambiguous_reflection(found):
+                if isinstance(found, dict) and found.get("belt") and found["belt"].get("visible"):
+                    last_belt = found["belt"]
+                if isinstance(vision, (TaughtLine, BoxLine)) and TaughtLine.ambiguous_reflection(found):
                     previous = None
+                    stable_since = None
+                    stable_frames = 0
                     problem = self.message = "Đang kiểm tra lại vùng phản sáng hoặc vật thứ hai."
                     continue
-                if isinstance(vision, TaughtLine) and found["status"] == "scene_changed":
+                if isinstance(vision, (TaughtLine, BoxLine)) and found["status"] == "scene_changed":
+                    if isinstance(vision, BoxLine):
+                        vision.diagnose("alignment", found)
                     # Let vibrations settle without disarming Auto or resuming the belt.
                     previous = None
+                    stable_since = None
+                    stable_frames = 0
                     problem = found["message"]
                     self.message = "Đang tự căn lại ảnh. " + problem
                     continue
+                if isinstance(vision, BoxLine) and found["status"] == "multiple":
+                    vision.diagnose("multiple", found)
+                    multi_hits += 1
+                    if multi_hits < 3 or getattr(vision, "continuous", True):
+                        previous = None
+                        stable_since = None
+                        stable_frames = 0
+                        problem = self.message = found.get("message") or VISION_ERRORS["multiple"]
+                        continue
+                else:
+                    multi_hits = 0
+                if isinstance(vision, BoxLine) and found["status"] in {"unsuitable", "partial", "empty"}:
+                    previous = None
+                    stable_since = None
+                    stable_frames = 0
+                    problem = self.message = (
+                        "IR đang có vật · camera đang tìm góc gắp…"
+                        if getattr(vision, "continuous", True)
+                        else (found.get("message") or VISION_ERRORS.get(found["status"], "Chưa thấy trọn hộp."))
+                    )
+                    if ir_fallback_at is not None and time.monotonic() >= ir_fallback_at and last_belt and last_image is not None:
+                        edges = last_belt["edges_px"]
+                        fb_cx = float(edges["left"] + 0.45 * max(1.0, edges["right"] - edges["left"]))
+                        fb_cy = float(edges["top"] + 0.22 * max(1.0, edges["bottom"] - edges["top"]))
+                        fb_center = [fb_cx, fb_cy]
+                        fb_found = dict(
+                            status="located", center_px=fb_center, grasp_center_px=fb_center,
+                            aligned=False, belt=last_belt, clipped_top=True, belt_only_fallback=True,
+                        )
+                        plan = vision.predict(
+                            fb_center, aligned=False, belt=last_belt, raw_center=fb_center, found=fb_found, strict=False,
+                        )
+                        if self.report:
+                            self.report("Camera chưa bắt rõ hộp sau 3,5s · tự động gắp theo điểm dừng IR và nâng đọc QR.")
+                        target_zone = None if vision.lift_qr == "fallback" else ("ERR" if vision.validated_err_target() is not None else None)
+                        try:
+                            await self._execute_box(vision, fb_found, last_image, plan, fb_center, target_zone, belt_reading=None)
+                        except ValueError as exc:
+                            if self.vision is vision and self.connected():
+                                self._resume_ir_cycle(f"{exc} · Đang chạy tiếp Auto…")
+                        return
+                    continue
                 if found["status"] in {"size_changed", "scene_changed", "model_unavailable", "multiple", "unsuitable"}:
+                    if isinstance(vision, BoxLine) and getattr(vision, "continuous", True):
+                        problem = self.message = found.get("message") or VISION_ERRORS.get(found["status"], "Đang chờ khung hình ổn định.")
+                        continue
                     self.stop(found.get("message") or VISION_ERRORS.get(found["status"], "Không xác nhận được vật."))
                     return
                 if found["status"] != "located":
                     problem = found.get("message") or VISION_ERRORS[found["status"]]
                     previous = None
+                    stable_since = None
+                    stable_frames = 0
                     continue
-                if previous is not None and stable_target(previous, found, vision.setup.frame_size[0]):
-                    identity = {}
-                    args = (vision, image, found.pop("parcel"), detail[0] if detail else None)
-                    if self.event_sink:
-                        zone = await asyncio.to_thread(read_zone, *args, identity=identity)
-                    else:
-                        zone = await asyncio.to_thread(read_zone, *args)
-                    if zone == "ERROR" and self.use_ir:
-                        problem = self.message = QR_RETRY_MESSAGE
-                        previous = found
-                        continue
-                    if time.time() - frame_time > (.5 if self.use_ir else 1.5):
-                        problem = "Khung hình định vị đã quá cũ."
-                        previous = None
-                        continue
-                    if self.vision is not vision or self.state != "locating":
-                        return
-                    if not self.connected() or self.camera_uid() != vision.setup.camera_uid:
-                        self.stop("Mất kết nối hoặc camera đã đổi.")
-                        return
-                    if self.use_ir:
-                        self.qr_ms = round(1000*(time.monotonic()-self.held_at))
-                        if self.report:
-                            self.report(f"Đọc mã {zone} sau khi dừng IR · {self.qr_ms} ms")
+                stable = previous is not None and stable_target(previous, found, vision.setup.frame_size[0])
+                if not stable:
+                    candidate = None
+                    stable_since = None
+                    stable_frames = 0
+                else:
+                    stable_frames += 1
+                    if stable_since is None:
+                        stable_since = time.monotonic()
+                if isinstance(vision, BoxLine) and stable and stable_frames >= 2:
+                    gate_center = [(x + y) / 2 for x, y in zip(previous["center_px"], found["center_px"])]
+                    gate_raw = _grasp_raw_center(previous, found, gate_center)
                     try:
-                        if isinstance(vision, TaughtLine):
-                            found = vision.combine(previous, found)
-                        sequence = vision.sequence(found, zone)
+                        vision.predict(
+                            gate_center, aligned=found.get("aligned", True),
+                            belt=found.get("belt"), raw_center=gate_raw, found=found,
+                            strict=not getattr(vision, "continuous", True),
+                        )
+                    except DifficultAngleError as exc:
+                        callback = getattr(vision, "on_difficult_angle", None)
+                        self.stop(str(exc))
+                        if callback:
+                            callback(vision, exc, found)
+                        return
                     except ValueError as exc:
+                        vision.diagnose("position", found)
                         self.stop(str(exc))
                         return
-                    command = f"SORT:PICK:{sequence}"
-                    if isinstance(vision, TaughtLine) and vision.store is not None:
-                        trial = AutoTrial(vision, found, jpeg, frame_time, zone)
-                        if self.guided:
-                            try:
-                                await asyncio.to_thread(trial.prepare)
-                                trial.visual = await asyncio.to_thread(VisualCheck, trial)
-                            except ValueError as exc:
-                                self.stop(str(exc))
-                                return
-                            if self.vision is not vision or self.state != "locating":
-                                return
-                            if (not self.connected() or self.camera_uid() != vision.setup.camera_uid
-                                    or not 0 <= time.time() - frame_time < .5):
-                                previous = None
-                                problem = "Cần ảnh định vị mới trước khi hạ kẹp."
-                                continue
-                            command = f"SORT:GUIDE:{trial.visual.token}:{sequence}"
-                        try:
-                            vision.history.record(trial, "pending", "Đang thực hiện chu trình.")
-                        except Exception:
-                            logger.exception("Could not open Auto attempt")
-                            self.stop("Không ghi được nhật ký. Chưa gửi lệnh gắp.")
-                            return
-                        self.learning = trial
-                    if self.send(command):
-                        self.target = {**found, "zone": zone}
-                        self.state, self.message = "picking", f"Đang chạy chuỗi gắp thả vào khay {zone}."
-                        if self.event_sink:
-                            self.event_id = self.learning.key if self.learning else uuid.uuid4().hex
-                            self.event_sink("begin_pick", self.event_id, identity.get("code"), zone, frame_time)
-                        if isinstance(vision,TaughtLine):
-                            if self.learning is not None:
-                                self.learning_task = asyncio.create_task(self._watch_learning(self.learning))
-                            self.message = f"QR {zone} · {self.qr_ms} ms · Đang gắp tới điểm thả chung."
-                        self.deadline = time.monotonic() + (70 if isinstance(vision,TaughtLine) else PICK_TIMEOUT_SECONDS)
+                try:
+                    contour = found.pop("parcel")
+                    if isinstance(vision, BoxLine) and misses >= 2 and misses % 4:
+                        reading = await asyncio.to_thread(read_zone, image, contour, None, True)
                     else:
-                        self.stop("Không gửi được chuỗi gắp đến ESP32.")
+                        reading = await asyncio.to_thread(read_zone, image, contour, detail[0] if detail else None)
+                    if reading is None and isinstance(vision, BoxLine):
+                        misses += 1
+                        if misses >= 2:
+                            vision.diagnose("qr", found)
+                            if misses % 4 == 0:
+                                enhanced = await asyncio.to_thread(vision.enhanced, image)
+                                reading = await asyncio.to_thread(read_zone, enhanced, contour, None, True)
+                except ValueError as exc:
+                    if isinstance(vision, BoxLine) and vision.validated_err_target() is not None:
+                        candidate = None
+                        reading = None
+                        misses += 1
+                    else:
+                        self.stop(str(exc))
+                        return
+                if self.vision is not vision or self.state != "locating":
                     return
-                previous = found
-                problem = "Vị trí gắp chưa ổn định giữa hai khung hình."
-            self.stop("Chưa đọc được QR. Đã dừng Auto." if problem == QR_RETRY_MESSAGE else problem)
+                max_decode_age = 1.5 if isinstance(vision, BoxLine) else (.5 if self.use_ir else 1.5)
+                if time.time() - frame_time > max_decode_age:
+                    problem = "Khung hình định vị đã quá cũ."
+                    previous = None
+                    stable_since = None
+                    stable_frames = 0
+                    continue
+                if reading is not None and candidate is not None and reading != candidate:
+                    if isinstance(vision, BoxLine) and vision.validated_err_target() is not None:
+                        candidate = None
+                        reading = None
+                        misses += 1
+                    else:
+                        self.stop("Mã trên hai ảnh không trùng nhau. Dừng để kiểm tra tem.")
+                        return
+                if reading is None:
+                    box_err_target = vision.validated_err_target() if isinstance(vision, BoxLine) else None
+                    eff_delay = 0.25 if (isinstance(vision, BoxLine) and found.get("clipped_top")) else (
+                        vision.lift_qr_delay if isinstance(vision, BoxLine) else 2.0
+                    )
+                    can_route_unreadable = (
+                        isinstance(vision, BoxLine)
+                        and (vision.lift_qr == "fallback" or (vision.lift_qr == "off" and box_err_target is not None))
+                        and stable and stable_frames >= 2 and stable_since is not None
+                        and time.monotonic() - stable_since >= eff_delay
+                    )
+                    if can_route_unreadable:
+                        if not self.connected() or self.camera_uid() != vision.setup.camera_uid:
+                            self.stop("Mất kết nối hoặc camera đã đổi.")
+                            return
+                        center = [(x + y) / 2 for x, y in zip(previous["center_px"], found["center_px"])]
+                        raw_center = _grasp_raw_center(previous, found, center)
+                        try:
+                            plan = vision.predict(
+                                center, aligned=found.get("aligned", True),
+                                belt=found.get("belt"), raw_center=raw_center, found=found,
+                                strict=not getattr(vision, "continuous", True),
+                            )
+                        except DifficultAngleError as exc:
+                            callback = getattr(vision, "on_difficult_angle", None)
+                            self.stop(str(exc))
+                            if callback:
+                                callback(vision, exc, found)
+                            return
+                        except ValueError as exc:
+                            vision.diagnose("position", found)
+                            previous = found
+                            problem = self.message = str(exc)
+                            continue
+                        if vision.lift_qr == "fallback":
+                            if self.report:
+                                suffix = (
+                                    "nâng lên đọc lại QR (không đọc được sẽ chuyển khay ERR)."
+                                    if box_err_target is not None
+                                    else "vị trí ổn định trong 8 px, thử nâng tại lift để đọc lại QR."
+                                )
+                                self.report(f"Chưa rõ QR sau {eff_delay:.1f} s trên băng · {suffix}")
+                            vision.diagnose("cycle", found)
+                            try:
+                                await self._execute_box(vision, found, image, plan, center, None, belt_reading=None)
+                            except ValueError as exc:
+                                if getattr(vision, "continuous", True) and self.vision is vision and self.connected():
+                                    if self.report:
+                                        self.report(f"{exc} · Auto tự tiếp tục chờ kiện tiếp theo.")
+                                    self._resume_ir_cycle(f"{exc} · Đang chạy tiếp Auto…")
+                                else:
+                                    self.stop(str(exc))
+                            return
+                        if self.report:
+                            self.report(
+                                f"Chưa đọc được QR sau {eff_delay:.1f} s trên băng · "
+                                "chuyển mặc định sang khay ERR để xử lý lại."
+                            )
+                        vision.diagnose("cycle", found)
+                        try:
+                            await self._execute_box(vision, found, image, plan, center, "ERR", belt_reading=None)
+                        except ValueError as exc:
+                            if getattr(vision, "continuous", True) and self.vision is vision and self.connected():
+                                if self.report:
+                                    self.report(f"{exc} · Auto tự tiếp tục chờ kiện tiếp theo.")
+                                self._resume_ir_cycle(f"{exc} · Đang chạy tiếp Auto…")
+                            else:
+                                self.stop(str(exc))
+                        return
+                    problem = self.message = QR_RETRY_MESSAGE
+                    previous = found
+                    continue
+                if candidate is None:
+                    candidate = reading
+                    previous = found
+                    self.message = "Đang xác nhận mã 1/2 trên kiện đã dừng."
+                    problem = QR_RETRY_MESSAGE
+                    continue
+                zone = reading[0]
+                if not self.connected() or self.camera_uid() != vision.setup.camera_uid:
+                    self.stop("Mất kết nối hoặc camera đã đổi.")
+                    return
+                if self.use_ir:
+                    self.qr_ms = round(1000*(time.monotonic()-self.held_at))
+                    if self.report:
+                        self.report(f"Đọc mã {zone} sau khi dừng IR · {self.qr_ms} ms")
+                try:
+                    if isinstance(vision, TaughtLine):
+                        found = vision.combine(previous, found)
+                    if isinstance(vision, BoxLine):
+                        center = [(x+y)/2 for x,y in zip(previous["center_px"],found["center_px"])]
+                        raw_center = _grasp_raw_center(previous, found, center)
+                        try:
+                            plan = vision.predict(
+                                center, aligned=found.get("aligned", True),
+                                belt=found.get("belt"), raw_center=raw_center, found=found,
+                                strict=not getattr(vision, "continuous", True),
+                            )
+                        except DifficultAngleError as exc:
+                            callback = getattr(vision, "on_difficult_angle", None)
+                            self.stop(str(exc))
+                            if callback:
+                                callback(vision, exc, found)
+                            return
+                        except ValueError as exc:
+                            vision.diagnose("position", found)
+                            previous = found
+                            problem = self.message = str(exc)
+                            continue
+                        vision.diagnose("cycle", found)
+                        try:
+                            await self._execute_box(
+                                vision, found, image, plan, center, zone,
+                                belt_reading=reading,
+                            )
+                        except ValueError as exc:
+                            if getattr(vision, "continuous", True) and self.vision is vision and self.connected():
+                                if self.report:
+                                    self.report(f"{exc} · Auto tự tiếp tục chờ kiện tiếp theo.")
+                                self._resume_ir_cycle(f"{exc} · Đang chạy tiếp Auto…")
+                            else:
+                                self.stop(str(exc))
+                        return
+                    sequence = vision.sequence(found, zone)
+                except ValueError as exc:
+                    self.stop(str(exc))
+                    return
+                command = f"SORT:PICK:{sequence}"
+                if isinstance(vision, TaughtLine) and vision.store is not None:
+                    trial = AutoTrial(vision, found, jpeg, frame_time, zone)
+                    if self.guided:
+                        try:
+                            await asyncio.to_thread(trial.prepare)
+                            trial.visual = await asyncio.to_thread(VisualCheck, trial)
+                        except ValueError as exc:
+                            self.stop(str(exc))
+                            return
+                        if self.vision is not vision or self.state != "locating":
+                            return
+                        if (not self.connected() or self.camera_uid() != vision.setup.camera_uid
+                                or not 0 <= time.time() - frame_time < .5):
+                            previous = None
+                            problem = "Cần ảnh định vị mới trước khi hạ kẹp."
+                            continue
+                        command = f"SORT:GUIDE:{trial.visual.token}:{sequence}"
+                    try:
+                        vision.history.record(trial, "pending", "Đang thực hiện chu trình.")
+                    except Exception:
+                        logger.exception("Could not open Auto attempt")
+                        self.stop("Không ghi được nhật ký. Chưa gửi lệnh gắp.")
+                        return
+                    self.learning = trial
+                if self.send(command):
+                    self.target = {**found, "zone": zone}
+                    self.state, self.message = "picking", f"Đang chạy chuỗi gắp thả vào khay {zone}."
+                    self._begin_pick(reading, zone, frame_time)
+                    if isinstance(vision,TaughtLine):
+                        if self.learning is not None:
+                            self.learning_task = asyncio.create_task(self._watch_learning(self.learning))
+                        self.message = f"QR {zone} · {self.qr_ms} ms · Đang gắp tới điểm thả chung."
+                    self.deadline = time.monotonic() + (70 if isinstance(vision,TaughtLine) else PICK_TIMEOUT_SECONDS)
+                else:
+                    self.stop("Không gửi được chuỗi gắp đến ESP32.")
+                return
+            if isinstance(vision, BoxLine) and getattr(vision, "continuous", True) and self.vision is vision and self.connected():
+                if self.report:
+                    self.report(f"{problem} · Không tự dừng, tiếp tục chạy Auto chờ kiện.")
+                self._resume_ir_cycle("Đang tiếp tục chạy Auto chờ kiện tiếp theo…")
+                return
+            self.stop("Chưa xác nhận được mã trên hai ảnh. Đã dừng Auto." if problem == QR_RETRY_MESSAGE else problem)
         except Exception:
-            self.stop("Lỗi xử lý định vị. Xem log máy chủ.")
             logger.exception("Automatic picking failed")
+            if isinstance(vision, BoxLine) and getattr(vision, "continuous", True) and self.vision is vision and self.connected():
+                if self.report:
+                    self.report("Lỗi xử lý tạm thời · không tự dừng Auto, tiếp tục chạy chờ kiện.")
+                self._resume_ir_cycle("Đang tiếp tục chạy Auto chờ kiện tiếp theo…")
+                return
+            self.stop("Lỗi xử lý định vị. Xem log máy chủ.")

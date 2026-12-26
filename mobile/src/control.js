@@ -3,6 +3,10 @@ const $ = id => document.getElementById(id);
 export function setupControl(client, openConsole) {
   let state, busy = false, epoch = 0, statusTimer, frameTimer, photoId, ready = false;
   const slot = () => Number($("lens").value);
+  const query = () => {
+    const box = !$("pickOptions").hidden && slot() === 0 && $("pickMode").value === "box";
+    return "slot=" + slot() + (box ? "&mode=box&lift_qr=fallback" : "&mode=pick");
+  };
   const active = id => id === epoch && !$("operations").hidden && !document.hidden;
   const manual = { homeArm: "arm/home", openGrip: "line/grip/open", closeGrip: "line/grip/close", stopBelt: "belt/stop" };
   const review = () => state?.pick_state === "awaiting_review" && state.pending_review;
@@ -10,8 +14,9 @@ export function setupControl(client, openConsole) {
   function buttons() {
     const blocked = busy || !state?.online || state.testing;
     $("lens").disabled = busy || !!state?.mode;
+    $("pickMode").disabled = busy || !!state?.mode || slot() !== 0;
     $("observe").disabled = busy || !state?.cameras[slot()]?.active || !!state.mode;
-    $("auto").disabled = busy || !state || (!state.mode && (blocked || !ready || state.belt !== "STOPPED"));
+    $("auto").disabled = busy || !state || (!state.mode && (blocked || ready !== query() || state.belt !== "STOPPED"));
     $("auto").textContent = state?.mode ? "Dừng tự động" : "Chạy tự động";
     for (const id of Object.keys(manual)) {
       $(id).disabled = blocked || !!state.mode || (id !== "stopBelt" && state.belt !== "STOPPED");
@@ -51,18 +56,26 @@ export function setupControl(client, openConsole) {
       const next = await client.request("/api/line/status");
       if (!active(id)) return;
       state = next;
-      if (next.mode) $("lens").value = String(next.slot);
+      if (next.mode) {
+        $("lens").value = String(next.slot);
+        $("pickMode").value = next.mode;
+      }
       const index = slot();
       if (next.mode || !next.online || !next.cameras[index]?.active) ready = false;
       buttons();
       let message = next.fault || next.message || "Đã kết nối";
+      if (next.mode === "box") {
+        const lift = { fallback: "Nâng đọc lại", off: "Lỗi vào ERR", verify: "Đối chiếu sau khi nâng" };
+        message = "Hộp IR · " + (lift[next.lift_qr] || "Auto") + " · " + message;
+      }
       if (!next.online) message = "Mất kết nối ESP32";
       else if (!next.mode && next.cameras[index]?.active) {
-        const result = await client.request("/api/line/readiness?slot=" + index);
+        const params = query();
+        const result = await client.request("/api/line/readiness?" + params);
         if (!active(id)) return;
-        if (index === slot()) {
-          ready = result.ready;
-          message = ready ? "Sẵn sàng" : result.message || "Chưa sẵn sàng";
+        if (params === query()) {
+          ready = result.ready ? params : false;
+          message = ready ? result.description || "Sẵn sàng" : result.message || "Chưa sẵn sàng";
         }
       }
       $("machine").textContent = message + " · " + ({ STOPPED: "Băng đã dừng", RUNNING: "Băng đang chạy" }[next.belt] || "Chưa rõ trạng thái băng");
@@ -132,10 +145,16 @@ export function setupControl(client, openConsole) {
     frame(epoch);
   };
   $("exitControl").onclick = close;
-  $("lens").onchange = () => { ready = false; hideFrame("Đang chuyển camera…"); buttons(); };
+  $("lens").onchange = () => {
+    if (slot() !== 0) $("pickMode").value = "pick";
+    ready = false;
+    hideFrame("Đang chuyển camera…");
+    buttons();
+  };
+  $("pickMode").onchange = () => { ready = false; buttons(); };
   $("consoleLink").onclick = openConsole;
   $("observe").onclick = () => send("line/observe?slot=" + slot());
-  $("auto").onclick = () => state?.mode ? send("line/stop") : send("line/start?slot=" + slot(), "Chạy tự động");
+  $("auto").onclick = () => state?.mode ? send("line/stop") : send("line/start?" + query(), "Chạy tự động");
   for (const [id, path] of Object.entries(manual)) {
     $(id).onclick = () => send(path, id === "stopBelt" ? "" : $(id).textContent);
   }

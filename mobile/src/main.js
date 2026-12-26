@@ -60,6 +60,7 @@ const client = {
     $("stationName").textContent = new URL(base).host;
     $("stationName").disabled = true;
     $("consoleLink").hidden = data.user.role !== "admin";
+    $("pickOptions").hidden = data.user.role !== "admin";
     const latest = data.totals.latest_error?.id;
     if (previous && localStorage.alerts === "yes") {
       if (previous.online && !data.online) notify(21, "Mất kết nối ESP32", "Kiểm tra thiết bị tại trạm.");

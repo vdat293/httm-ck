@@ -192,17 +192,71 @@ def align_deck(reference, image, marks):
     return matrix, error
 
 
+def affine_anchors(ref, gray, marks):
+    """Allow different horizontal and vertical scales after the camera tilts."""
+    if gray.shape != (480, 640) or len(marks) != 4:
+        raise ValueError("Thiếu mốc khung băng.")
+    expected = np.float64(marks)
+    matrix = np.eye(3)
+    warped = gray
+    for radius in (MAX_TAG_SHIFT + 4, 6):
+        if radius > 6:
+            # Reduce sensitivity to local scale changes in the coarse search.
+            observed = rail_matches(cv2.GaussianBlur(ref, (0, 0), 1.25),
+                                    cv2.GaussianBlur(warped, (0, 0), 1.25), marks, radius)
+        else:
+            observed = rail_matches(ref, warped, marks, radius)
+        design = np.column_stack((observed, np.ones(4)))
+        fit, _, rank, _ = np.linalg.lstsq(design, expected, rcond=None)
+        if rank != 3:
+            raise ValueError("Các mốc khung băng thẳng hàng.")
+        matrix = np.vstack((fit.T, [0., 0., 1.])) @ matrix
+        validate(matrix, gray.shape, MAX_TAG_SHIFT)
+        warped = cv2.warpPerspective(gray, matrix, gray.shape[::-1])
+    measured = rail_matches(ref, warped, marks, 6)
+    error = float(np.linalg.norm(measured - expected, axis=1).max())
+    if error > MAX_ERROR:
+        raise ValueError("Sai số mốc khung băng vượt 2 px.")
+    return matrix, error
+
+
+def align_tilted_deck(reference, image, marks):
+    if len(marks) != 5:
+        raise ValueError("Thiếu mốc cố định.")
+    matrix, error = affine_anchors(cv2.cvtColor(reference, cv2.COLOR_BGR2GRAY),
+                                   cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), marks[:4])
+    aligned = cv2.warpPerspective(image, matrix, (640, 480))
+    delta = belt_edges(reference) - belt_edges(aligned)
+    # The top colour boundary can shift with focus. Require the same signed
+    # displacement on both sides, plus independent support on the lower edge.
+    offsets = []
+    for strip in (delta[0, 100:205], delta[0, 440:565]):
+        if np.mean(np.isfinite(strip)) < .75:
+            raise ValueError("Không thấy đủ mép trên.")
+        offset = np.nanmedian(strip)
+        if abs(offset) > 8 or np.mean(np.abs(strip - offset) <= 3) < .65:
+            raise ValueError("Mép trên không ổn định.")
+        offsets.append(offset)
+    if abs(offsets[0]-offsets[1]) > 3 or np.mean(np.abs(delta[1, 440:565]) <= 5) < .65:
+        raise ValueError("Hai mép băng không nhất quán.")
+    return matrix, error
+
+
 def lift_view(reference, image, initial):
     """Observation only. During lifting the gripper can obscure a green edge.
     Re-measure all four fixed anchors and require agreement with the pre-grasp
     registration. Never derive a new target or confirm a successful pick from this fallback.
     """
-    if initial.get("method") != "deck" or initial.get("registered") or initial.get("ids"):
+    if initial.get("method") not in ("deck", "affine") or initial.get("registered") or initial.get("ids"):
         return None
     try:
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
         ref = cv2.imdecode(np.frombuffer(reference["jpeg"], np.uint8), cv2.IMREAD_GRAYSCALE)
-        matrix, error = align_rails(ref, gray, json.loads(reference["marks"])[:4], limit=MAX_TAG_SHIFT)
+        marks = json.loads(reference["marks"])[:4]
+        if initial["method"] == "affine":
+            matrix, error = affine_anchors(ref, gray, marks)
+        else:
+            matrix, error = align_rails(ref, gray, marks, limit=MAX_TAG_SHIFT)
         grid = probes(gray.shape)
         delta = project(matrix, grid) - project(np.asarray(initial["matrix"]), grid)
         if np.linalg.norm(delta, axis=1).max() > MAX_ERROR:
@@ -248,9 +302,13 @@ def check_view(reference, uid, image):
                 color = cv2.imdecode(np.frombuffer(reference["jpeg"], np.uint8), cv2.IMREAD_COLOR)
                 try:
                     matrix, error = align_deck(color, image, marks)
-                except ValueError as exc:
-                    raise ValueError("Chưa khớp khung băng. Giữ rõ con lăn trái, thanh dưới và hai mép xanh.") from exc
-                method, label = "deck", "Khung và hai mép băng"
+                    method, label = "deck", "Khung và hai mép băng"
+                except ValueError:
+                    try:
+                        matrix, error = align_tilted_deck(color, image, marks)
+                    except ValueError as exc:
+                        raise ValueError("Chưa khớp khung băng. Giữ rõ con lăn trái, thanh dưới và hai mép xanh.") from exc
+                    method, label = "affine", "Bù góc camera theo 4 mốc và hai mép băng"
             if registered:
                 for i, box in found.items():
                     if np.linalg.norm(project(matrix, box)-saved[i], axis=1).max() > 3:

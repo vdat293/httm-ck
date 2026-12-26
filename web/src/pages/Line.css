@@ -380,3 +380,15 @@ time {
     font-size: 15px;
   }
 }
+
+.lineOptions { margin: 0 0 10px; flex-wrap: wrap; }
+.lineOptions label { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.advisor p { white-space: pre-line; margin-top: 8px; }
+.advisor small { display: block; margin: 8px 0; }
+.angleNotice {
+  background: #faf4e8;
+  color: var(--amber);
+  padding: 10px 14px;
+  border-left: 3px solid currentColor;
+  margin-bottom: 12px;
+}

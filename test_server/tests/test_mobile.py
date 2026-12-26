@@ -361,3 +361,55 @@ def test_late_read_reuses_event_without_overwriting_operator(monitor):
     assert history.detail(2)["code"] == "MANUAL"
     assert len(history.records()["items"]) == 2
 
+
+
+def test_box_mode_and_advisor_respect_station_permissions(monitor, monkeypatch):
+    sender = Mock()
+    monkeypatch.setattr(server.serial_mgr, "send", sender)
+    origin = {"Origin": "https://station", "X-HTTM-Advisor": "1"}
+    manager = signed(monitor, "leader", "manager")
+    admin = signed(monitor, "owner", "admin")
+    assert manager.post("/api/line/start?mode=box", headers=origin).status_code == 403
+    assert manager.get("/api/line/anchors").status_code == 403
+    assert manager.get("/api/line/advisor").status_code == 403
+    assert admin.get("/api/line/advisor").is_success
+    assert admin.post("/api/line/advisor", headers=origin).status_code == 403
+    assert admin.post("/api/line/start?mode=box&slot=1", headers=origin).status_code == 409
+    sender.assert_not_called()
+
+
+def test_authenticated_admin_box_readiness_matches_start(monitor, monkeypatch):
+    from test_server.box_line import BoxLine, HOME
+    from unittest.mock import AsyncMock
+
+    uart = server.SerialManager()
+    uart.connected, uart.protocol, uart.belt_state = True, 2, "STOPPED"
+    uart.servo_pose_reported, uart.servo_angles = True, HOME
+    uart._parse_rx("SENSOR_LEVEL:gpio=19,level=HIGH,active=0,role=infeed,ir_sort=1")
+    uart.send = Mock()
+    camera = server.DualCameraManager()
+    camera.uids[0] = "usb"
+    camera.latest_jpeg[0] = b"preview"
+    monkeypatch.setattr(server, "serial_mgr", uart)
+    monkeypatch.setattr(server, "dual_cam", camera)
+    monkeypatch.setattr(server, "line_observe", AsyncMock())
+    monkeypatch.setattr(server, "pick_controller", server.PickController(uart.send, lambda: True, lambda: "usb", lambda: None))
+    monkeypatch.setattr(server.pick_controller, "start", Mock())
+    points = [dict(id=str(i), center_px=center, pose=[yaw, 13, 15, 139, 90, 90],
+                   trial=dict(source="manual_box", lift_observed=True, open_angle=55,
+                              lift_pose=[yaw, 17, 20, 136, 90, 90]))
+              for i, (center, yaw) in enumerate([([316, 153], 77), ([354, 151], 80), ([349, 166], 80)])]
+    def config(slot, **options):
+        assert slot == 0
+        return BoxLine("usb", {"camera": "usb"}, points, server.execute_box, **options)
+    monkeypatch.setattr(server, "box_config", config)
+    admin = signed(monitor, "owner", "admin")
+    camera.last_frame_ts[0] = time.time()
+    params = {"slot": 0, "mode": "box", "lift_qr": "fallback"}
+    result = admin.get("/api/line/readiness", params=params).json()
+    assert result["ready"] and result["continuous"] and result["allow_err_bin"]
+    assert admin.post("/api/line/start", params=params, headers={
+        "Origin": "https://station", "X-HTTM-Advisor": "1"}).is_success
+    vision, = server.pick_controller.start.call_args.args
+    assert vision.lift_qr == result["lift_qr"] and vision.consult is None
+    uart.send.assert_not_called()

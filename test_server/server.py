@@ -39,12 +39,12 @@ WAIT_FOR_IPHONE = os.environ.get("HTTM_SIDE_CAMERA") == "iphone"
 if not __package__:
     sys.path.insert(0, str(BASE_DIR.parent))
 
-from backend.app.ai.decoder import decode_image_codes
 from backend.app.hardware.serial_transport import SerialTransport
 from test_server.arm_kinematics import ArmGeometry, ArmSetup, GripRequest, JogRequest, JointJogRequest
 from test_server.batch_scan import BatchScan
 from test_server.parcel_history import EventWriter, ParcelHistory
 from test_server.web_build import DIST, PAGES, ensure_web_build
+from test_server import deepseek_advisor
 from test_server.taught_line import AUTO_BELT_SPEED_PCT, TaughtLine
 from test_server.pick_history import PickHistory
 from test_server.grasp_observation import measure_open_grip, stationary_cylinder
@@ -55,11 +55,16 @@ from test_server.belt_detection import (
     detect_green_belt_quad,
     locate_parcel_smart,
 )
-from test_server.detail_qr import detail_codes
+from test_server.detail_qr import detail_codes, preview_codes
 from test_server.detach import ParcelTracker, analyze_detach_frame
 from test_server.detach_train import DEFAULT_CAPTURE_DIR, RealCaptureStore
 from test_server.pick_controller import PickController, read_zone
+from test_server.box_line import (
+    BoxLine, BINS, HOME as BOX_HOME, QR_READ_POSE, VALIDATED_ERR_BIN,
+    DifficultAngleError, conveyor_spec, detect_belt_geometry,
+)
 from test_server.pick_samples import ROUTE_NAMES, SampleDraft, SampleMap, SamplePickVision, SampleStore
+from test_server.teach import BOX_GROUP, match_box
 from test_server.teach import EDGE_GUIDES, EDGE_RADIUS, EDGE_RADII, RAIL_MARKS, Frame, TeachStore, match_trial, preview_point, validate_cylinder, normalize_cylinder
 from test_server.view_alignment import check_view, lift_view, project, rectify, same_camera_model
 from test_server.picking import (
@@ -139,6 +144,7 @@ class SerialManager:
         self.pose_expected: list[int] | None = None
         self.pwm_outputs = None
         self.arm_capability = "waiting"
+        self.arm_smooth_ready = False
         self.protocol = None
         self.arm_busy = False
         self.arm_stop_id = 0
@@ -218,6 +224,7 @@ class SerialManager:
         self.initial_stop_pending = False
         self.pwm_outputs = None
         self.arm_capability = "waiting"
+        self.arm_smooth_ready = False
         self.protocol = None
         self.servo_pose_reported = False
         self._previous_reports.clear()
@@ -271,7 +278,7 @@ class SerialManager:
                 self.interrupt_arm()
             elif line == "ERROR:UNKNOWN_CMD:" + self.pose_command:
                 self.taught_pose.set_exception(ValueError("Firmware hiện tại chưa hỗ trợ lệnh này."))
-            elif (self.pose_command == "HOME" or self.pose_command.startswith(("ARM:MOVE:", "SERVO:"))) and line.startswith("ERROR:ARM_"):
+            elif (self.pose_command == "HOME" or self.pose_command.startswith(("ARM:MOVE:", "ARM:SMOOTH:", "SERVO:"))) and line.startswith("ERROR:ARM_"):
                 message = {
                     "ERROR:ARM_PWM_WRITE": "ESP32 không ghi được PWM tới PCA9685.",
                     "ERROR:ARM_PWM_NOT_READY": "ESP32 chưa khởi tạo được PCA9685.",
@@ -321,8 +328,12 @@ class SerialManager:
         if line == "SENSOR:BLOCK":
             self.sensor_blocked = True
             self.last_ir_event = {"blocked": True, "at": now}
+            if self.sensor_input.get("status") == "ready":
+                self.sensor_input = {**self.sensor_input, "active": True, "at": now}
         elif line in {"SORT:HELD_CAMERA", "SORT:HELD_IR"}:
             self.belt_state = "STOPPED"
+            if line == "SORT:HELD_IR" and self.sensor_input.get("status") == "ready":
+                self.sensor_input = {**self.sensor_input, "active": True, "at": now}
         elif line in {"SORT:READY", "SORT:DONE"}:
             self.belt_state = "RUNNING"
             self.sensor_blocked = False
@@ -332,19 +343,23 @@ class SerialManager:
         elif line == "SENSOR:CLEAR":
             self.sensor_blocked = False
             self.last_ir_event = {"blocked": False, "at": now}
+            if self.sensor_input.get("status") == "ready":
+                self.sensor_input = {**self.sensor_input, "active": False, "at": now}
         elif line == "ERROR:UNKNOWN_CMD:SENSOR:STATUS":
             self.sensor_input = {"status": "unsupported"}
         elif line.startswith("ARM:DIAG:"):
             bits = line.partition("outputs=")[2].split(",")[0]
             self.pwm_outputs = bits if len(bits) == 6 and set(bits) <= {"0", "1"} else None
-        elif line == "ARM:CAPS:XYZ1":
+        elif line.startswith("ARM:CAPS:XYZ1"):
             self.arm_capability = "ready"
+            self.arm_smooth_ready = "SMOOTH1" in line
         elif line == "PROTO:2":
             self.protocol = 2
         elif line == "ERROR:UNKNOWN_CMD:PROTO?":
             self.protocol = 1
         elif line == "ERROR:UNKNOWN_CMD:ARM:CAPS":
             self.arm_capability = "unsupported"
+            self.arm_smooth_ready = False
         elif line == "ERROR:BELT_STALL":
             self.belt_stalled = True
         elif line.startswith("SENSOR_LEVEL:"):
@@ -671,6 +686,18 @@ def require_manual():
 
 
 def persist_pick(action, attempt, *args):
+    if action == "begin_box":
+        code, zone, stamp, center = args
+        if batch_scan.active and batch_scan.slot == auto_pick_slot:
+            batch_scan.begin_box(attempt, center, stamp)
+        action, args = "begin_pick", (code, zone, stamp)
+    if action == "resolve_pick":
+        code, zone, stamp, shipment = args
+        event = batch_scan.finish_box(attempt, code, zone, stamp, shipment)
+        event_writer.submit(action, attempt, event, code, zone)
+        return
+    if action == "end_pick" and batch_scan.box_attempt and batch_scan.box_attempt[0] == attempt:
+        batch_scan.box_attempt = None
     if action == "begin_pick":
         code, zone, stamp = args
         key = ("code", code)
@@ -689,6 +716,7 @@ def handle_hardware_line(line: str):
         serial_mgr.belt_state = "UNKNOWN"
         serial_mgr.protocol = None
         serial_mgr.arm_capability = "waiting"
+        serial_mgr.arm_smooth_ready = False
         serial_mgr.sensor_input = {"status": "waiting"}
         serial_mgr.servo_pose_reported = False
         serial_mgr.send("STOP")
@@ -927,6 +955,397 @@ for page in PAGES:
                       methods=["GET"], name=page, include_in_schema=False)
 
 
+def box_config(slot, *, lift_qr="fallback", allow_err_bin=None, continuous=True):
+    if slot != 0:
+        raise HTTPException(409, "Hộp IR sử dụng camera trên.")
+    uid, _, image = pick_snapshot(slot)
+    store = TeachStore(TEACH_DB)
+    ref = store.reference(BOX_GROUP)
+    view = check_view(ref, uid, image)
+    belt = detect_belt_geometry(image)
+    if view["state"] != "ok" and not belt["visible"]:
+        raise HTTPException(409, "Chưa thấy mặt băng chuyền xanh trong khung camera. Chỉnh camera nhìn thấy băng chuyền.")
+    if not ParcelOBBLocator.default().available or serial_mgr.arm_capability != "ready" or serial_mgr.protocol != 2:
+        raise HTTPException(409, "Cần bộ định vị và ESP32 hỗ trợ di chuyển từng bước.")
+    points = store.mapping(uid, image.shape[1::-1], BOX_GROUP).points
+    if not points and ref is not None:
+        points = store.mapping(ref["camera"], (ref["width"], ref["height"]), BOX_GROUP).points
+    try:
+        return BoxLine(
+            uid, ref, points, execute_box,
+            lift_qr=lift_qr, allow_err_bin=allow_err_bin, err_bin=VALIDATED_ERR_BIN, continuous=continuous,
+        )
+    except (ValueError, OSError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+async def box_diagnosis(vision, issue, found):
+    """One asynchronous, numeric-only diagnosis per cycle. Never supplies a servo target."""
+    try:
+        action = {
+            "qr": "contrast",
+            "position": "verify",
+            "alignment": "verify" if (found.get("belt") or {}).get("visible") else "restore_view",
+            "multiple": "clear_view",
+            "cycle": "verify",
+        }.get(issue, "verify")
+        belt = found.get("belt")
+        data = dict(issue=issue, local_action=action, ir_blocked=bool(serial_mgr.sensor_input.get("active")),
+                    box_lifts=deepseek_advisor.box_context(getattr(vision, "all_points", vision.points)),
+                    aligned=bool(found.get("aligned", issue != "alignment")),
+                    belt_visible=bool(belt.get("visible")) if isinstance(belt, dict) else True,
+                    ir_grasp_profile=conveyor_spec())
+        if isinstance(belt, dict):
+            data["conveyor"] = belt
+        if "center_px" in found:
+            data["center_px"] = [round(float(n), 1) for n in found["center_px"]]
+        if "error_px" in found and "drift_px" in found:
+            data.update(residual_px=found["error_px"], drift_px=found["drift_px"])
+        if issue == "alignment":
+            jpeg, _, _ = pick_controller.frame()
+            data.update((await asyncio.to_thread(deepseek_advisor.measure, vision.ref,
+                                                  vision.setup.camera_uid, decode_jpeg(jpeg), None))[0])
+        result = await advisor.analyze(data, action, "Đang kiểm tra lại ảnh tại máy.", min_interval=3.0)
+        if pick_controller.vision is not vision:
+            return
+        if issue == "qr" and result["action"] in ("red_channel", "contrast"):
+            vision.recovery = result["action"]
+        source = "DeepSeek" if result["source"] == "deepseek" else "Tại máy"
+        serial_mgr._push_log("AUTO", source + " · " + (result.get("reason") or result["recommendation"]))
+    except Exception:
+        serial_mgr._push_log("AUTO", "Tiếp tục kiểm tra tại máy khi chẩn đoán không có kết quả.")
+
+
+async def execute_box(controller, vision, found, before, plan, zone, *, belt_reading=None):
+    """Run one pick after the IR hold. The controller handles retries and reporting."""
+    lift_qr = getattr(vision, "lift_qr", "off")
+    err_target = vision.validated_err_target() if hasattr(vision, "validated_err_target") else None
+    if zone is None:
+        if lift_qr != "fallback":
+            raise ValueError("Sai khay hoặc tay chưa ở HOME.")
+        if belt_reading is not None and getattr(vision, "expected_zone", None) not in (None, belt_reading[0]):
+            raise ValueError("QR khác khay dự kiến. Chưa hạ tay.")
+    elif zone == "ERR":
+        if err_target is None:
+            raise ValueError("Chưa có đường đi khay ERR được xác thực.")
+    else:
+        if getattr(vision, "expected_zone", None) not in (None, zone):
+            raise ValueError("QR khác khay dự kiến. Chưa hạ tay.")
+        if zone not in BINS:
+            raise ValueError("Sai khay hoặc tay chưa ở HOME.")
+    continuous_flex = bool(getattr(vision, "continuous", False) and not found.get("aligned", True))
+    stop_id = serial_mgr.arm_stop_id
+    if await serial_mgr.read_pose() != BOX_HOME:
+        if continuous_flex:
+            await move_arm_smoothly(BOX_HOME, stop_id)
+        else:
+            raise ValueError("Sai khay hoặc tay chưa ở HOME.")
+
+    def report(text):
+        if getattr(controller, "report", None):
+            controller.report(text)
+        elif hasattr(serial_mgr, "_push_log"):
+            serial_mgr._push_log("AUTO", text)
+
+    def guard():
+        check_arm_session(stop_id)
+        jpeg, stamp, *_ = controller.frame()
+        if (controller.vision is not vision or controller.state != "picking" or not controller.connected()
+                or controller.camera_uid() != vision.setup.camera_uid or not jpeg or not 0 <= time.time()-stamp < .8):
+            raise ValueError("Mất hình, mất kết nối hoặc lượt gắp đã đổi.")
+
+    async def occupied():
+        guard()
+        sensor = serial_mgr.sensor_input
+        if sensor.get("active") and time.time() - sensor.get("at", 0) > 2:
+            # Refresh stale IR reading before rejecting an occupied hold.
+            serial_mgr.send("SENSOR:STATUS", log=False)
+            wait_until = time.monotonic() + 0.5
+            while time.monotonic() < wait_until:
+                await asyncio.sleep(0.05)
+                guard()
+                sensor = serial_mgr.sensor_input
+                if time.time() - sensor.get("at", 0) <= 2:
+                    break
+        if not sensor.get("active") or time.time()-sensor.get("at", 0) > 2:
+            raise ValueError("IR không còn xác nhận hộp.")
+
+    async def move(pose):
+        guard()
+        await move_arm_smoothly(pose, stop_id)
+        guard()
+
+    async def inspect(opened):
+        last = time.time() + .18
+        deadline = time.monotonic() + 3
+        checks = []
+        reason = "Chưa có đủ ảnh mới để xác nhận."
+        while time.monotonic() < deadline:
+            await asyncio.sleep(.04)
+            guard()
+            jpeg, stamp, *_ = controller.frame()
+            if not jpeg or stamp <= last or time.time()-stamp > .15:
+                continue
+            last = stamp
+            frame = decode_jpeg(jpeg)
+            if frame is None:
+                continue
+            if opened:
+                await occupied()
+                try:
+                    pins = await asyncio.to_thread(vision.check_open, before, frame, found)
+                except ValueError as exc:
+                    reason = str(exc)
+                    checks.clear()
+                    continue
+                checks.append(pins)
+                if np.ptp(checks, axis=0).max() > 4:
+                    checks = [pins]
+            else:
+                ir_clear = (not serial_mgr.sensor_input.get("active", True)
+                            and serial_mgr.sensor_input.get("at", 0) >= raised_at)
+                if found.get("aligned", True):
+                    result = await asyncio.to_thread(ParcelOBBLocator.default().locate, frame, reject_glare=True)
+                    belt_clear = result["status"] == "empty"
+                else:
+                    belt_now = await asyncio.to_thread(detect_belt_geometry, frame)
+                    belt_clear = bool(belt_now.get("visible"))
+                    if belt_clear and "center_px" in found and not found.get("belt_only_fallback"):
+                        result = await asyncio.to_thread(ParcelOBBLocator.default().locate, frame, reject_glare=True)
+                        if result.get("status") == "located" and "center_px" in result:
+                            if np.linalg.norm(np.subtract(result["center_px"], found["center_px"])) <= 35:
+                                belt_clear = False
+                if not belt_clear or not ir_clear:
+                    reason = "Chưa xác nhận băng trống sau khi nâng. Đã dừng trước khi xoay."
+                    checks.clear()
+                    continue
+                checks.append(True)
+            if time.time()-stamp > .25:
+                checks.clear()
+            if len(checks) >= 3:
+                return
+        raise ValueError(reason)
+
+    async def read_lifted_qr(expected_reading, confirmed_belt_zone):
+        guard()
+        if await serial_mgr.read_pose() != qr_pose:
+            raise ValueError("Tay máy chưa đúng vị trí đưa hộp đọc QR.")
+        last = time.time() + vision.lift_qr_settle
+        deadline = time.monotonic() + vision.lift_qr_timeout
+        previous_lifted = None
+        candidate = None
+        controller.message = "Đang đọc lại 2 ảnh QR mới tại vị trí đưa hộp."
+        while time.monotonic() < deadline:
+            await asyncio.sleep(.04)
+            guard()
+            jpeg, stamp, *detail = controller.frame()
+            if not jpeg or stamp <= last or not 0 <= time.time()-stamp <= .5:
+                continue
+            last = stamp
+            frame = await asyncio.to_thread(decode_jpeg, jpeg)
+            if frame is None:
+                continue
+            try:
+                lifted = await asyncio.to_thread(vision.locate_qr_pose, frame, found)
+            except ValueError:
+                previous_lifted = None
+                candidate = None
+                continue
+            if lifted.get("status") != "located" or TaughtLine.ambiguous_reflection(lifted):
+                # Fallback direct QR scan in QR_POSE_BOUNDS when box is dark/taped and OBB misses at QR pose.
+                if continuous_flex:
+                    fallback_contour = np.array([[150, 40], [540, 40], [540, 380], [150, 380]], dtype=np.int32)
+                    try:
+                        direct_reading = await asyncio.to_thread(
+                            vision.read_qr_in_box, frame, fallback_contour, detail[0] if detail else None, read_zone,
+                        )
+                    except ValueError:
+                        direct_reading = None
+                    if direct_reading is not None and (expected_reading is None or direct_reading == expected_reading):
+                        if candidate is None:
+                            candidate = direct_reading
+                            controller.message = "Đang xác nhận mã 1/2 tại vị trí đưa hộp."
+                            continue
+                        if direct_reading == candidate:
+                            return direct_reading
+                        candidate = None
+                        continue
+                previous_lifted = None
+                candidate = None
+                continue
+            stable = previous_lifted is not None and stable_target(previous_lifted, lifted, vision.setup.frame_size[0])
+            if not stable:
+                candidate = None
+            contour = lifted["parcel"]
+            try:
+                reading = await asyncio.to_thread(
+                    vision.read_qr_in_box, frame, contour, detail[0] if detail else None, read_zone,
+                )
+            except ValueError:
+                if lift_qr == "fallback" and err_target is not None:
+                    previous_lifted = lifted
+                    candidate = None
+                    continue
+                raise
+            guard()
+            if time.time() - stamp > 1.5:
+                previous_lifted = None
+                candidate = None
+                continue
+            if reading is None:
+                previous_lifted = lifted
+                continue
+            if expected_reading is not None and reading != expected_reading:
+                if lift_qr == "fallback" and err_target is not None:
+                    previous_lifted = lifted
+                    candidate = None
+                    continue
+                raise ValueError("Mã QR tại vị trí lift không khớp mã đã đọc trên băng. Đã dừng tại lift.")
+            if confirmed_belt_zone is not None and reading[0] != confirmed_belt_zone:
+                raise ValueError("Miền QR tại vị trí lift khác miền đã xác nhận trên băng. Đã dừng tại lift.")
+            if candidate is not None and reading != candidate:
+                if lift_qr == "fallback" and err_target is not None:
+                    previous_lifted = lifted
+                    candidate = None
+                    continue
+                raise ValueError("Mã QR trên hai ảnh tại vị trí lift không trùng nhau. Đã dừng tại lift.")
+            if candidate is None:
+                candidate = reading
+                previous_lifted = lifted
+                controller.message = "Đang xác nhận mã 1/2 tại vị trí đưa hộp."
+                continue
+            if stable:
+                return reading
+        return None
+
+    grip, lift = plan["pose"], plan["above_pose"]
+    hold_angle = int(grip[5])
+    qr_pose = QR_READ_POSE + [hold_angle]
+    yaw = grip[0]
+    waypoint_base = list(plan["waypoint_pose"][:5]) if plan.get("waypoint_pose") else [yaw, 45, 60, 103, 90]
+    mid_base = list(plan["mid_pose"][:5]) if plan.get("mid_pose") else None
+    waypoint = waypoint_base + [55]
+    mid_approach = (mid_base + [55]) if mid_base is not None else [yaw, 20, 24, 132, 90, 55]
+    approach = lift[:5]+[55]
+    if continuous_flex:
+        try:
+            await occupied()
+        except ValueError:
+            return "RETRY"
+    else:
+        await occupied()
+    if zone == "ERR":
+        controller.message = "Không đọc được QR · đang tiếp cận hộp với kẹp mở để chuyển sang khay ERR."
+    elif zone is not None:
+        controller.message = f"QR {zone} · đang tiếp cận hộp với kẹp mở."
+    else:
+        controller.message = "Chưa rõ QR trên băng · đang tiếp cận hộp với kẹp mở để đưa lên đọc QR."
+    for pose in (waypoint, mid_approach, approach, grip[:5]+[55]):
+        if not continuous_flex:
+            await occupied()
+        await move(pose)
+    if continuous_flex:
+        await asyncio.sleep(0.25)
+        guard()
+    else:
+        controller.message = "Đang xác nhận hai má kẹp trên ba ảnh mới."
+        await inspect(True)
+        await occupied()
+        if await serial_mgr.read_pose() != grip[:5]+[55]:
+            raise ValueError("Góc kẹp mở đã thay đổi.")
+    if getattr(serial_mgr, "arm_smooth_ready", False):
+        await move(grip[:5] + [hold_angle])
+        if hold_angle > 90:
+            await asyncio.sleep(0.25)
+    else:
+        close_steps = [a for a in (70, 82, 90) if a < hold_angle] + [hold_angle]
+        for angle in close_steps:
+            await move(grip[:5]+[angle])
+        if hold_angle > 90:
+            await asyncio.sleep(0.45)
+    await move(lift)
+
+    if zone == "ERR":
+        target = err_target
+        vision.last_lift_qr = dict(mode=lift_qr, status="err_routed", zone="ERR")
+    else:
+        target = BINS[zone] if zone is not None else None
+    if lift_qr == "verify":
+        if mid_base is not None:
+            await move(mid_base + [hold_angle])
+        controller.message = "Đang đưa hộp lên vị trí đọc đối chiếu QR trước camera."
+        await move(qr_pose)
+        lifted_reading = await read_lifted_qr(belt_reading, zone)
+        if lifted_reading is not None:
+            vision.last_lift_qr = dict(mode="verify", status="matched", zone=lifted_reading[0])
+            report(f"Đọc đối chiếu QR tại vị trí đưa hộp khớp mã trên băng ({zone}).")
+        else:
+            vision.last_lift_qr = dict(mode="verify", status="unreadable", zone=zone)
+            report(f"Chưa đọc lại được QR tại vị trí đưa hộp · giữ mã {zone} đã xác nhận trên băng.")
+    elif lift_qr == "fallback" and zone is None:
+        if mid_base is not None:
+            await move(mid_base + [hold_angle])
+        controller.message = "Đang đưa hộp lên vị trí đọc QR trước camera."
+        await move(qr_pose)
+        lifted_reading = await read_lifted_qr(belt_reading, None)
+        if lifted_reading is not None:
+            zone = lifted_reading[0]
+            if getattr(vision, "expected_zone", None) not in (None, zone):
+                raise ValueError("QR tại vị trí lift khác khay dự kiến. Đã dừng tại lift.")
+            if zone not in BINS:
+                raise ValueError("Miền QR tại vị trí lift không hợp lệ. Đã dừng tại lift.")
+            target = BINS[zone]
+            vision.lifted_reading = lifted_reading
+            vision.last_lift_qr = dict(mode="fallback", status="confirmed", zone=zone)
+            if isinstance(getattr(controller, "target", None), dict):
+                controller.target["zone"] = zone
+            if getattr(controller, "qr_ms", None) is None and getattr(controller, "held_at", 0):
+                controller.qr_ms = round(1000 * (time.monotonic() - controller.held_at))
+            report(f"Đã xác nhận QR {zone} trên 2 ảnh mới tại vị trí đưa hộp.")
+        else:
+            err_pose = vision.validated_err_target()
+            if err_pose is not None:
+                zone = "ERR"
+                target = err_pose
+                vision.last_lift_qr = dict(mode="fallback", status="err_routed", zone="ERR")
+                if isinstance(getattr(controller, "target", None), dict):
+                    controller.target["zone"] = "ERR"
+                report("Chưa đọc được QR tại vị trí đưa hộp · chuyển mặc định sang khay ERR để xử lý lại.")
+            else:
+                vision.last_lift_qr = dict(mode="fallback", status="unreadable_stopped", zone=None)
+                raise ValueError("Chưa xác nhận được 2 ảnh QR tại vị trí đưa hộp và chưa có đường đi khay ERR được xác thực. Đã dừng tại lift để kiểm tra.")
+    elif mid_base is not None:
+        await move(mid_base + [hold_angle])
+
+    await move(waypoint_base+[hold_angle])
+    raised_at = time.time()
+    serial_mgr.send("SENSOR:STATUS", log=False)
+    controller.message = "Kiểm tra IR và ảnh băng sau khi nâng."
+    try:
+        await inspect(False)
+    except ValueError:
+        if not continuous_flex:
+            raise
+        # Box was not lifted off IR: open gripper, return cleanly to HOME, and let continuous Auto keep running!
+        controller.message = "Chưa nhấc được hộp · về HOME và tự chạy tiếp Auto."
+        await move(waypoint)
+        await move(BOX_HOME)
+        return "RETRY"
+    controller.message = f"Đang đưa hộp tới khay {zone}."
+    turned = target[:1] + waypoint_base[1:5]
+    await move(turned+[hold_angle])
+    await move(target+[hold_angle])
+    hold_sec = 0.6 if continuous_flex else 1.5
+    controller.message = f"Đã tới khay {zone} · giữ kẹp {hold_sec:g} giây trước khi thả."
+    await asyncio.sleep(hold_sec)
+    controller.message = f"Đang mở kẹp tại khay {zone}."
+    await move(target+[55])
+    controller.message = "Đang trở về HOME."
+    for pose in (turned+[55], waypoint, BOX_HOME):
+        await move(pose)
+    return zone
+
+
 def line_pick_config(slot: int):
     """Choose an existing, complete pick configuration. Never infer drop-off angles."""
     uid, _, image = pick_snapshot(slot)
@@ -1005,12 +1424,216 @@ def require_visual_gate(vision):
     return True
 
 
+advisor = deepseek_advisor.Advisor()
+difficult_angle_state: dict[str, Any] | None = None
+difficult_angle_task: asyncio.Task | None = None
+
+
+_difficult_cell_last_call: dict[tuple[float, float], float] = {}
+
+
+def clear_difficult_angle_state() -> None:
+    global difficult_angle_state
+    difficult_angle_state = None
+
+
+def trigger_difficult_angle_analysis(vision: BoxLine, exc: DifficultAngleError, found: dict) -> None:
+    """Server-owned non-blocking DeepSeek diagnosis for difficult angles; deduplicated by (fx, fy) cell."""
+    global difficult_angle_state, difficult_angle_task
+    event_id = uuid.uuid4().hex[:12]
+    diag = dict(exc.diagnostics)
+    belt = found.get("belt") if isinstance(found, dict) else None
+    allowed = bool(diag.get("allowed", False))
+    meas = diag.get("measurement", {})
+    fx_val, fy_val = meas.get("fx"), meas.get("fy")
+    cell_key = (round(float(fx_val) / 0.03) * 0.03, round(float(fy_val) / 0.03) * 0.03) if (fx_val is not None and fy_val is not None) else None
+    now_mono = time.monotonic()
+    remote = vision.consult is not None
+    skip_remote = not remote or (
+        allowed
+        and cell_key is not None
+        and (now_mono - _difficult_cell_last_call.get(cell_key, -1e9)) < 60.0
+    )
+    difficult_angle_state = {
+        "event_id": event_id,
+        "at": time.time(),
+        "status": "ready" if skip_remote else "analyzing",
+        "allowed": allowed,
+        "message": str(exc),
+        "reasons": diag.get("reasons", []),
+        "measurement": meas,
+        "diagnostics": diag.get("diagnostics", {}),
+        "required_action": diag.get("required_action", "teach_local_neighborhood"),
+        "source": "local" if skip_remote else "pending",
+        "reason": "",
+        "note": (
+            "Đã ghi nhận vị trí cần dạy thêm tại máy."
+            if skip_remote
+            else "Đang gửi số đo góc khó cho DeepSeek ghi nhận nền (không chặn tay gắp)…"
+        ),
+        "recommendation": deepseek_advisor.ACTIONS["check_teaching"],
+    }
+    if allowed:
+        serial_mgr._push_log("AUTO", f"Ngoài vùng dạy ({', '.join(diag.get('reasons', []))}) · Auto vẫn gắp bằng nội suy mở rộng.")
+    else:
+        serial_mgr._push_log("AUTO", f"Góc khó ({', '.join(diag.get('reasons', []))}) · Đã dừng trước khi hạ tay.")
+    if skip_remote:
+        return
+    if cell_key is not None:
+        _difficult_cell_last_call[cell_key] = now_mono
+    payload = {
+        "event_id": event_id,
+        "issue": "difficult_angle",
+        "auto_continuing": allowed,
+        "local_action": "check_teaching",
+        "reasons": diag.get("reasons", []),
+        "measurement": meas,
+        "diagnostics": diag.get("diagnostics", {}),
+        "belt_visible": bool(belt.get("visible")) if isinstance(belt, dict) else False,
+        "conveyor": belt if isinstance(belt, dict) else None,
+        "box_lifts": deepseek_advisor.box_context(getattr(vision, "all_points", vision.points)),
+        "ir_grasp_profile": conveyor_spec(),
+        "machine": {
+            "belt_state": serial_mgr.belt_state,
+            "ir_blocked": bool(serial_mgr.sensor_input.get("active")),
+            "servo_angles": list(serial_mgr.servo_angles) if serial_mgr.servo_pose_reported else None,
+        },
+    }
+
+    async def _run():
+        global difficult_angle_state
+        try:
+            result = await advisor.analyze(
+                payload, "check_teaching", str(exc), min_interval=0.0, urgent=True, event_id=event_id,
+            )
+            if difficult_angle_state is None or difficult_angle_state.get("event_id") != event_id:
+                return
+            difficult_angle_state = {
+                **difficult_angle_state,
+                "status": "ready",
+                "source": result.get("source", "local"),
+                "action": result.get("action", "check_teaching"),
+                "reason": result.get("reason", ""),
+                "note": result.get("note", ""),
+                "recommendation": result.get("recommendation", deepseek_advisor.ACTIONS["check_teaching"]),
+            }
+            src = "DeepSeek" if result.get("source") == "deepseek" else "Tại máy"
+            summary = result.get("reason") or result.get("note") or result.get("recommendation")
+            serial_mgr._push_log("AUTO", f"{src} (góc khó) · {summary}")
+        except Exception:
+            if difficult_angle_state is not None and difficult_angle_state.get("event_id") == event_id:
+                difficult_angle_state = {
+                    **difficult_angle_state,
+                    "status": "ready",
+                    "source": "local",
+                    "note": (
+                        "DeepSeek chưa phản hồi; Auto vẫn tiếp tục gắp bình thường bằng nội suy tại máy."
+                        if allowed
+                        else "DeepSeek không phản hồi. Giữ dừng an toàn để kiểm tra góc gắp."
+                    ),
+                }
+
+    try:
+        asyncio.get_running_loop()
+        difficult_angle_task = asyncio.create_task(_run())
+    except RuntimeError:
+        difficult_angle_task = None
+
+
+@_station.get("/api/line/advisor")
+def advisor_status():
+    return {"configured": bool(deepseek_advisor.api_key()), "model": deepseek_advisor.MODEL}
+
+
+def advisor_measurements(slot):
+    def recent(index):
+        jpeg, stamp = dual_cam.latest_frame(index)
+        if not jpeg or not 0 <= time.time() - stamp <= .8:
+            return None
+        return decode_jpeg(jpeg)
+
+    uid = dual_cam.uids[slot]
+    frame, other = recent(slot), recent(1 - slot)
+    ref = TeachStore(TEACH_DB).reference("Mặc định")
+    data, action, message = deepseek_advisor.measure(ref, uid, frame, other)
+    if uid != dual_cam.uids[slot]:
+        raise HTTPException(409, "Camera vừa thay đổi. Hãy đo lại.")
+    data["ir_blocked"] = bool(serial_mgr.sensor_blocked)
+    data["multiple_objects"] = bool(batch_scan.slot == slot and len(batch_scan.objects) > 1)
+    if (data["aligned"] or data.get("belt_visible")) and not line_readiness(slot, "box" if slot == 0 and TeachStore(TEACH_DB).reference(BOX_GROUP) else "pick")["ready"]:
+        action = "check_teaching"
+        message += " Đã thấy băng chuyền nhưng Auto còn điều kiện chưa đạt."
+    if slot == 0 and ref is not None and uid and frame is not None:
+        store = TeachStore(TEACH_DB)
+        box_ref = store.reference(BOX_GROUP)
+        if box_ref and box_ref["jpeg"] == ref["jpeg"]:
+            points = store.mapping(uid, frame.shape[1::-1], BOX_GROUP).points
+            if not points:
+                points = store.mapping(box_ref["camera"], (box_ref["width"], box_ref["height"]), BOX_GROUP).points
+            match = None
+            if points and data["aligned"] and data["ir_blocked"] and not data["multiple_objects"]:
+                view = check_view(box_ref, uid, frame)
+                if view["state"] == "ok":
+                    target = locate_parcel_smart(rectify(frame, view), detector="yolo",
+                                                 allow_multiple=False, reject_glare=True)
+                    match = match_box(target, points)
+            samples = deepseek_advisor.box_context(points, match)
+            if samples:
+                data.update(box_lifts=samples, local_action=action)
+    return data, action, message
+
+
+@_station.get("/api/line/anchors")
+def line_anchors(slot: int = 0):
+    """Live calibration overlay, local only. Never call DeepSeek from this poll."""
+    slot = _validate_slot(slot)
+    if pick_controller.active or serial_mgr.arm_busy or serial_mgr.belt_state != "STOPPED":
+        raise HTTPException(409, "Dừng máy trước khi căn camera.")
+    uid, _, image = pick_snapshot(slot)
+    ref = TeachStore(TEACH_DB).reference("Mặc định")
+    data, _, message = deepseek_advisor.measure(ref, uid, image, None)
+    return {"measurements": data, "message": message}
+
+
+@_station.post("/api/line/advisor")
+async def analyze_line(request: Request, slot: int = 0):
+    # Do not expose a billable proxy to the LAN or accept third-party form posts.
+    if (not request.client or request.client.host not in ("127.0.0.1", "::1")
+            or request.headers.get("X-HTTM-Advisor") != "1"):
+        raise HTTPException(403, "Mở trang bằng localhost trên máy điều khiển.")
+    slot = _validate_slot(slot)
+    def check_idle():
+        require_manual()
+        if serial_mgr.belt_state != "STOPPED" or pick_test_state["running"]:
+            raise HTTPException(409, "Chỉ phân tích khi băng và tay máy đang dừng.")
+
+    check_idle()
+    uid = dual_cam.uids[slot]
+    stop_id = serial_mgr.arm_stop_id
+    measurements = await asyncio.to_thread(advisor_measurements, slot)
+    check_idle()
+    result = await advisor.analyze(*measurements)
+    check_idle()
+    if uid != dual_cam.uids[slot] or stop_id != serial_mgr.arm_stop_id:
+        raise HTTPException(409, "Trạng thái đã đổi. Hãy phân tích lại.")
+    return result
+
+
 @_station.get("/api/line/readiness")
-def line_readiness(slot: int = 0):
+def line_readiness(slot: int = 0, mode: Literal["pick", "box"] = "pick",
+                   lift_qr: Literal["off", "verify", "fallback"] | None = None,
+                   allow_err_bin: bool | None = None,
+                   continuous: bool = True):
     slot = _validate_slot(slot)
     try:
         require_ir()
-        vision = line_pick_config(slot)
+        if mode != "box" and ((lift_qr is not None and lift_qr != "off") or allow_err_bin is True):
+            raise HTTPException(409, "Tùy chọn đọc QR khi nâng chỉ dùng cho chế độ Hộp IR.")
+        eff_lift = lift_qr if lift_qr is not None else "fallback"
+        vision = (
+            box_config(slot, lift_qr=eff_lift, allow_err_bin=allow_err_bin, continuous=continuous)
+            if mode == "box" else line_pick_config(slot)
+        )
         guided = require_visual_gate(vision)
         transit = vision.setup.poses["transit"]
         if not serial_mgr.servo_pose_reported or serial_mgr.servo_angles != transit:
@@ -1018,7 +1641,11 @@ def line_readiness(slot: int = 0):
         description = getattr(vision, "description", f"Auto · Băng {AUTO_BELT_SPEED_PCT}% · Dừng theo IR · Đọc mã và gắp thả theo vùng.")
         if guided:
             description += " Kiểm tra 3 ảnh khi kẹp đang mở."
-        return {"ready": True, "visual_gate": guided, "trainable": isinstance(vision, TaughtLine),
+        return {"ready": True, "visual_gate": guided or isinstance(vision, BoxLine), "trainable": isinstance(vision, TaughtLine),
+                "lift_qr": getattr(vision, "lift_qr", "off") if isinstance(vision, BoxLine) else "off",
+                "allow_err_bin": getattr(vision, "allow_err_bin", False) if isinstance(vision, BoxLine) else False,
+                "continuous": getattr(vision, "continuous", True) if isinstance(vision, BoxLine) else True,
+                "err_bin_validated": VALIDATED_ERR_BIN is not None,
                 "description": description}
     except HTTPException as exc:
         return {"ready": False, "message": exc.detail}
@@ -1040,13 +1667,19 @@ async def line_status():
               or (e["dir"] == "RX" and e["msg"].startswith(("SORT:", "ERROR:", "LOG:EMERGENCY_STOP", "READY")))]
     return dict(online=serial_mgr.connected and time.time()-serial_mgr.last_uart_report < 5,
                 belt=serial_mgr.belt_state, rpm=serial_mgr.belt_rpm,
-                cameras=dual_cam.status_dict(), mode="pick" if pick["active"] else None,
+                cameras=dual_cam.status_dict(), mode=("box" if isinstance(pick_controller.vision, BoxLine) else "pick") if pick["active"] else None,
+                lift_qr=getattr(pick_controller.vision, "lift_qr", "off") if isinstance(pick_controller.vision, BoxLine) else None,
+                lift_qr_result=getattr(pick_controller.vision, "last_lift_qr", None) if isinstance(pick_controller.vision, BoxLine) else None,
+                allow_err_bin=getattr(pick_controller.vision, "allow_err_bin", False) if isinstance(pick_controller.vision, BoxLine) else False,
+                continuous=getattr(pick_controller.vision, "continuous", True) if isinstance(pick_controller.vision, BoxLine) else True,
+                err_bin_validated=VALIDATED_ERR_BIN is not None,
                 pick_state=pick["state"], pending_review=pick["pending_review"],
-                visual_gate=pick.get("guided", False),
+                difficult_angle=difficult_angle_state,
+                visual_gate=pick.get("guided", False) or isinstance(pick_controller.vision, BoxLine),
                 consecutive_misses=pick["consecutive_misses"],
                 observing=scan.active, scan_slot=scan.slot,
                 slot=auto_pick_slot if pick["active"] else scan.slot,
-                message=pick["message"] if pick["active"] else scan.message,
+                message=pick["message"] if pick["active"] or pick["state"] == "finished" else scan.message,
                 fault=pick["message"] if pick["state"] == "fault" else None,
                 scan_count=scan.count, pick_count=pick_controller.completed, qr_ms=pick_controller.qr_ms,
                 training=pick_controller.training_status(),
@@ -1071,15 +1704,46 @@ async def line_observe(slot: int = 0):
 
 
 @_station.post("/api/line/start")
-async def line_start(slot: int = 0, mode: Literal["pick", "train"] = "pick"):
-    global auto_pick_slot
+async def line_start(slot: int = 0, mode: Literal["pick", "train", "ir_trial", "box"] = "pick",
+                     expected_zone: Literal["BAC", "TRUNG", "NAM"] | None = None,
+                     lift_qr: Literal["off", "verify", "fallback"] | None = None,
+                     allow_err_bin: bool | None = None,
+                     continuous: bool = True,
+                     request: Request = None):
+    global auto_pick_slot, difficult_angle_state
     slot = _validate_slot(slot)
+    difficult_angle_state = None
+    if mode != "box" and ((lift_qr is not None and lift_qr != "off") or allow_err_bin is True):
+        raise HTTPException(409, "Tùy chọn đọc QR khi nâng chỉ dùng cho chế độ Hộp IR.")
+    if allow_err_bin is True and expected_zone is not None:
+        raise HTTPException(409, "Không thể bật khay ERR khi đã cố định khay dự kiến.")
+    eff_lift = lift_qr if lift_qr is not None else "fallback"
+    eff_allow_err = False if expected_zone is not None else allow_err_bin
     async with arm_session() as stop_id:
-        vision = await asyncio.to_thread(line_pick_config, slot)
+        vision = await asyncio.to_thread(
+            (lambda s: box_config(s, lift_qr=eff_lift, allow_err_bin=eff_allow_err, continuous=continuous)) if mode == "box" else line_pick_config,
+            slot,
+        )
+        if isinstance(vision, BoxLine):
+            vision.on_cycle_start = clear_difficult_angle_state
+            advisor_enabled = bool(
+                request and request.client and request.client.host in ("127.0.0.1", "::1")
+                and request.headers.get("X-HTTM-Advisor") == "1"
+            )
+            vision.on_difficult_angle = trigger_difficult_angle_analysis
+            if advisor_enabled:
+                vision.consult = box_diagnosis
+        if expected_zone is not None:
+            if not isinstance(vision, BoxLine):
+                raise HTTPException(409, "Chỉ kiểm tra khay dự kiến trong chế độ hộp.")
+            vision.expected_zone = expected_zone
         if mode == "train" and not isinstance(vision, TaughtLine):
             raise HTTPException(409, "Auto đang dùng cấu hình khay khác bộ trụ tím.")
         require_ir()
-        guided = require_visual_gate(vision)
+        ir_trial = mode == "ir_trial"
+        if ir_trial and (serial_mgr.sensor_input.get("active") or serial_mgr.belt_state != "STOPPED"):
+            raise HTTPException(409, "Chỉ cấp thử khi băng dừng và IR trống.")
+        guided = False if ir_trial else require_visual_gate(vision)
         check_arm_session(stop_id)
         if not serial_mgr.status()["uart_live"] or serial_mgr.protocol != 2:
             raise HTTPException(409, "Kiểm tra kết nối ESP32 và giao thức điều khiển.")
@@ -1094,11 +1758,11 @@ async def line_start(slot: int = 0, mode: Literal["pick", "train"] = "pick"):
                 vision,
                 use_ir=True,
                 review_pause=isinstance(vision, TaughtLine) and vision.store is not None,
-                auto_retry_miss=isinstance(vision, TaughtLine), guided=guided,
+                auto_retry_miss=not ir_trial and isinstance(vision, TaughtLine), guided=guided, ir_trial=ir_trial,
             )
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
-        serial_mgr._push_log("AUTO", getattr(vision, "description", "Đã bật Auto gắp thả theo khay."))
+        serial_mgr._push_log("AUTO", "Chỉ chạy băng đến IR, không gắp." if ir_trial else getattr(vision, "description", "Đã bật Auto gắp thả theo khay."))
     return {"ok": True}
 
 
@@ -1445,7 +2109,9 @@ def teach_check(slot: int = 0, group: str = "Mặc định", trial_id: str | Non
         raise HTTPException(409, "Khung hình đã cũ. Đang thử lại.")
     # A valid center is useful for teaching even before the first pose exists.
     # Keep match_trial strict for motion planning.
-    if group == "Mặc định" and not any(p.get("trial") for p in mapping.points):
+    if group == BOX_GROUP:
+        obj = match_box(target, mapping.points)
+    elif group == "Mặc định" and not any(p.get("trial") for p in mapping.points):
         obj = validate_cylinder(target, image) or dict(center_px=target["center_px"], untrained=True)
     else:
         obj = match_trial(target, image, mapping.points)
@@ -1749,7 +2415,7 @@ def scan_camera(slot_id: int, after: float | None = None):
         for obj in targets.get("objects", []):
             decoded.extend(detail_codes(detail, image.shape[1::-1], obj["bbox"]))
     if not decoded:
-        decoded = decode_image_codes(image)
+        decoded = preview_codes(image)
     codes = [
         {
             "type": code.detect_method,
@@ -1784,7 +2450,7 @@ async def serial_disconnect():
 @_station.post("/api/serial/command")
 async def serial_command(req: CommandReq):
     command = req.command.strip()
-    if "\r" in command or "\n" in command or command.startswith(("SORT:", "ARM:MOVE:")):
+    if "\r" in command or "\n" in command or command.startswith(("SORT:", "ARM:MOVE:", "ARM:SMOOTH:")):
         raise HTTPException(400, "Nhập từng lệnh UART. Dùng bảng thử cánh tay để di chuyển XYZ.")
     if command == "STOP":
         serial_mgr.interrupt_arm()
@@ -2067,6 +2733,10 @@ async def save_pick_setup(setup: PickSetup, slot: int | None = None):
 
 
 def pick_snapshot(slot: int = 0):
+    return _timestamped_snapshot(slot)[:3]
+
+
+def _timestamped_snapshot(slot: int):
     slot = _validate_slot(slot)
     uid = dual_cam.uids[slot]
     jpeg, frame_time = dual_cam.latest_frame(slot)
@@ -2075,7 +2745,7 @@ def pick_snapshot(slot: int = 0):
     image = decode_jpeg(jpeg)
     if image is None:
         raise HTTPException(409, f"Không đọc được khung hình Camera {slot + 1}.")
-    return uid, jpeg, image
+    return uid, jpeg, image, frame_time
 
 
 @lru_cache(maxsize=4)
@@ -2199,12 +2869,13 @@ def _locate_on_image(
     allow_multiple: bool = False,
     select_index: int | None = None,
     decode_zone: bool = True,
+    keep_contour: bool = False,
 ) -> dict[str, Any]:
     setup = pick_setup_from_disk(uid) if calibrated else None
     if setup is not None and setup.camera_uid == uid and detector != "yolo":
         vision = PickVision(setup)
         found = vision.locate(image, allow_multiple=allow_multiple, select_index=select_index)
-        parcel = found.pop("parcel", None)
+        parcel = found.get("parcel") if keep_contour else found.pop("parcel", None)
         if decode_zone and parcel is not None:
             found["zone"] = PickVision.zone_for(image, parcel)
         return found
@@ -2218,7 +2889,7 @@ def _locate_on_image(
         select_index=select_index,
         include_contour=True,
     )
-    parcel = found.pop("parcel", None)
+    parcel = found.get("parcel") if keep_contour else found.pop("parcel", None)
     # If calibrated 4-corner setup exists and YOLO was explicitly selected, still compute xy_mm.
     if setup is not None and setup.camera_uid == uid:
         pv = PickVision(setup)
@@ -2486,57 +3157,68 @@ def preview_sample_map(slot: int = 0, allow_multiple: bool = False, select_index
 
 
 async def move_arm_smoothly(target_pose: list[int], stop_id: int) -> list[int]:
-    """Move all 6 servos safely to target_pose in <=14-deg synchronized segments while belt stays STOPPED."""
+    """Use synchronized firmware motion when available, with segmented moves for legacy boards."""
     if len(target_pose) != 6 or any(not (0 <= int(a) <= 180) for a in target_pose):
         raise ValueError("Tư thế mục tiêu phải gồm 6 góc từ 0° đến 180°.")
     goal = [int(a) for a in target_pose]
     current = await serial_mgr.read_pose()
     check_arm_session(stop_id)
 
-    # 1. Move arm joints S0..S3 smoothly in <=14 deg segments via ARM:MOVE (keeps belt STOPPED).
-    max_delta_03 = max(abs(goal[j] - current[j]) for j in range(4))
-    if max_delta_03 > 0:
-        if serial_mgr.arm_capability == "ready":
-            segments = max(1, (max_delta_03 + 13) // 14)
-            start_03 = current[:4]
-            for seg in range(1, segments + 1):
-                check_arm_session(stop_id)
-                interp = [
-                    round(start_03[j] + (goal[j] - start_03[j]) * seg / segments)
-                    for j in range(4)
-                ]
-                waypoint = interp + current[4:]
-                if waypoint != current:
-                    cmd = "ARM:MOVE:" + ",".join(map(str, waypoint))
-                    try:
-                        current = await serial_mgr.read_pose(cmd, "ARM:DONE:", waypoint, timeout=10)
-                    except ValueError:
-                        serial_mgr.send("STOP")
-                        raise
-        else:
-            for j in range(4):
-                if current[j] != goal[j]:
-                    check_arm_session(stop_id)
-                    waypoint = current.copy()
-                    waypoint[j] = goal[j]
-                    try:
-                        current = await serial_mgr.read_pose(
-                            f"SERVO:{j}:{goal[j]}", expected=waypoint, timeout=8
-                        )
-                    except ValueError:
-                        serial_mgr.send("STOP")
-                        raise
-
-    # 2. Rotate wrist S4 if needed.
-    if current[4] != goal[4]:
+    # 1. Move arm joints smoothly while belt stays STOPPED.
+    # When firmware supports ARM:SMOOTH, send ONE continuous synchronized quintic S-curve (no 14° stop-start jerks!).
+    if getattr(serial_mgr, "arm_smooth_ready", False) and current[:5] != goal[:5]:
         check_arm_session(stop_id)
-        waypoint = current.copy()
-        waypoint[4] = goal[4]
+        waypoint = goal[:5] + [current[5]]
+        cmd = "ARM:SMOOTH:" + ",".join(map(str, waypoint))
         try:
-            current = await serial_mgr.read_pose(f"SERVO:4:{goal[4]}", expected=waypoint, timeout=8)
+            current = await serial_mgr.read_pose(cmd, "ARM:DONE:", waypoint, timeout=12)
         except ValueError:
             serial_mgr.send("STOP")
             raise
+    else:
+        max_delta_03 = max(abs(goal[j] - current[j]) for j in range(4))
+        if max_delta_03 > 0:
+            if serial_mgr.arm_capability == "ready":
+                segments = max(1, (max_delta_03 + 13) // 14)
+                start_03 = current[:4]
+                for seg in range(1, segments + 1):
+                    check_arm_session(stop_id)
+                    interp = [
+                        round(start_03[j] + (goal[j] - start_03[j]) * seg / segments)
+                        for j in range(4)
+                    ]
+                    waypoint = interp + current[4:]
+                    if waypoint != current:
+                        cmd = "ARM:MOVE:" + ",".join(map(str, waypoint))
+                        try:
+                            current = await serial_mgr.read_pose(cmd, "ARM:DONE:", waypoint, timeout=10)
+                        except ValueError:
+                            serial_mgr.send("STOP")
+                            raise
+            else:
+                for j in range(4):
+                    if current[j] != goal[j]:
+                        check_arm_session(stop_id)
+                        waypoint = current.copy()
+                        waypoint[j] = goal[j]
+                        try:
+                            current = await serial_mgr.read_pose(
+                                f"SERVO:{j}:{goal[j]}", expected=waypoint, timeout=8
+                            )
+                        except ValueError:
+                            serial_mgr.send("STOP")
+                            raise
+
+        # 2. Rotate wrist S4 if needed.
+        if current[4] != goal[4]:
+            check_arm_session(stop_id)
+            waypoint = current.copy()
+            waypoint[4] = goal[4]
+            try:
+                current = await serial_mgr.read_pose(f"SERVO:4:{goal[4]}", expected=waypoint, timeout=8)
+            except ValueError:
+                serial_mgr.send("STOP")
+                raise
 
     # 3. Actuate gripper S5 last (once arm is stationary at waypoint).
     if current[5] != goal[5]:
@@ -2572,25 +3254,42 @@ async def move_to_saved_pose(req: MovePoseReq):
 
 def _plan_single_pick_cycle(req: PickTestReq) -> dict[str, Any]:
     slot = _validate_slot(req.slot)
-    uid, _, image = pick_snapshot(slot)
-    found = _locate_on_image(
-        uid,
-        image,
-        calibrated=(req.mode == "calibrated"),
-        detector=req.detector,
-        allow_multiple=True,
-        select_index=req.select_index,
-        decode_zone=(req.zone == "AUTO"),
-    )
-    if found.get("status") != "located":
-        raise HTTPException(
-            409,
-            f"Chưa định vị được vật hợp lệ trên Camera {slot + 1} (trạng thái: {found.get('status')}).",
+    uid = dual_cam.uids[slot]
+    automatic = req.zone == "AUTO"
+    zone = req.zone
+    for index in range(2 if automatic else 1):
+        jpeg, stamp, detail = dual_cam.paired_frame(slot)
+        image = decode_jpeg(jpeg) if jpeg else None
+        if not uid or dual_cam.uids[slot] != uid or image is None or time.time() - stamp > 2:
+            raise HTTPException(409, "Camera đã đổi hoặc mất hình.")
+        found = _locate_on_image(
+            uid, image, calibrated=(req.mode == "calibrated"), detector=req.detector,
+            allow_multiple=True, select_index=req.select_index, decode_zone=False, keep_contour=automatic,
         )
-
-    zone = req.zone if req.zone != "AUTO" else (found.get("zone") or "ERROR")
-    if zone not in ZONES:
-        zone = "ERROR"
+        if found.get("status") != "located":
+            raise HTTPException(409, f"Chưa định vị được vật trên Camera {slot + 1} ({found.get('status')}).")
+        if not automatic:
+            break
+        contour = found.pop("parcel", None)
+        if contour is None:
+            raise HTTPException(409, "Không xác định được vùng tem trên kiện.")
+        if index and (stamp <= first_stamp or not stable_target(previous, found, image.shape[1])):
+            raise HTTPException(409, "Cần hai ảnh mới của cùng một kiện đứng yên.")
+        try:
+            reading = read_zone(image, contour, detail)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        if reading is None or time.time() - stamp > .8 or dual_cam.uids[slot] != uid:
+            raise HTTPException(409, "Chưa xác nhận được mã trên ảnh mới.")
+        if not index:
+            previous, first_stamp, first_reading = found, stamp, reading
+            time.sleep(.12)
+        elif reading != first_reading:
+            raise HTTPException(409, "Mã trên hai ảnh không trùng nhau.")
+        else:
+            from backend.app.ai.decoder import parse_parcel_payload
+            found["zone"] = zone = reading[0]
+            found["tracking_code"] = parse_parcel_payload(reading[1]).tracking_code
 
     point_px = (
         found["top_center_px"]
@@ -2675,7 +3374,7 @@ async def plan_taught_cycle(slot: int):
     group = "Mặc định"
     vision = TaughtLine(uid, store.reference(group), store.mapping(uid, (640, 480), group).points, store=store)
     previous = None
-    for _ in range(2):
+    for frame_index in range(2):
         jpeg, stamp, detail = dual_cam.paired_frame(slot)
         if not jpeg or time.time() - stamp > .6 or dual_cam.uids[slot] != uid:
             raise ValueError("Camera đã đổi hoặc mất hình.")
@@ -2685,12 +3384,19 @@ async def plan_taught_cycle(slot: int):
             raise ValueError(found.get("message") or "Cần đúng một trụ tím trong ảnh.")
         if previous is None:
             previous, first_stamp = found, stamp
-            await asyncio.sleep(.12)
         elif stamp <= first_stamp or not stable_target(previous, found, 640):
             raise ValueError("Tâm vật chưa ổn định qua hai ảnh mới.")
+        reading = await asyncio.to_thread(read_zone, image, found.pop("parcel"), detail)
+        if reading is None:
+            raise ValueError("Chưa đọc được mã trên cả hai ảnh. Kiểm tra tem.")
+        if frame_index == 0:
+            first_reading = reading
+            await asyncio.sleep(.12)
+        elif first_reading != reading:
+            raise ValueError("Mã trên hai ảnh không trùng nhau. Kiểm tra tem.")
     found = vision.combine(previous, found)
     prediction = vision.check_position(found)
-    zone = await asyncio.to_thread(read_zone, vision, image, found.pop("parcel"), detail)
+    zone = reading[0]
     poses = vision.steps(found, zone)
     if time.time() - stamp > .8 or dual_cam.uids[slot] != uid:
         raise ValueError("Ảnh quá cũ hoặc camera đã đổi.")
@@ -2706,7 +3412,7 @@ async def plan_taught_cycle(slot: int):
 async def run_pick_test_cycle(req: PickTestReq):
     """Preview or execute one pick and place with the belt stopped."""
     if req.mode != "taught":
-        plan = _plan_single_pick_cycle(req)
+        plan = await asyncio.to_thread(_plan_single_pick_cycle, req)
         if req.dry_run:
             return {"ok": True, "dry_run": True, **plan}
 
@@ -2840,6 +3546,7 @@ def _run_detach_on_slot(
     slot: int,
     image: np.ndarray,
     *,
+    frame_time: float,
     detector: str = "hybrid",
     use_tracker: bool = True,
     rescue_crop: bool = True,
@@ -2852,7 +3559,7 @@ def _run_detach_on_slot(
     if setup is not None and setup.camera_uid != uid:
         setup = None
     tracker = detach_trackers[slot] if use_tracker else None
-    req_confirm = max(1, min(5, confirm_reads))
+    req_confirm = max(2, min(5, confirm_reads))
     req_attempts = max(req_confirm, min(15, max_attempts))
     result = analyze_detach_frame(
         image,
@@ -2860,6 +3567,7 @@ def _run_detach_on_slot(
         pick_setup=setup,
         detector=detector,
         tracker=tracker,
+        frame_time=frame_time,
         rescue_crop=rescue_crop,
         confirm_reads=req_confirm,
         max_attempts=req_attempts,
@@ -2893,6 +3601,7 @@ def detach_live(
         image,
         detector=detector,
         use_tracker=use_tracker,
+        frame_time=timestamp,
         rescue_crop=rescue_crop,
         confirm_reads=confirm_reads,
         max_attempts=max_attempts,
@@ -2911,12 +3620,13 @@ def detach_snapshot(
     max_attempts: int = 5,
 ):
     slot = _validate_slot(slot)
-    uid, jpeg, image = pick_snapshot(slot)
+    uid, jpeg, image, timestamp = _timestamped_snapshot(slot)
     result = _run_detach_on_slot(
         slot,
         image,
         detector=detector,
         use_tracker=use_tracker,
+        frame_time=timestamp,
         rescue_crop=rescue_crop,
         confirm_reads=confirm_reads,
         max_attempts=max_attempts,

@@ -97,9 +97,15 @@ export function createPoseEditor(run, onPose) {
       return data.filter(p => typeof p?.name === "string" && valid(p.pose));
     } catch { return []; }
   }
+  const dropPoses = [
+    {name: "Thả · Bắc", pose: [5, 21, 0, 150, 90, 90]},
+    {name: "Thả · Trung", pose: [25, 62, 20, 135, 90, 90]},
+    {name: "Thả · Nam", pose: [40, 90, 45, 135, 90, 99]},
+    {name: "Thả · ERR", pose: [50, 150, 95, 135, 90, 55]},
+  ];
   function presets(items) {
     sources = items.filter(item => valid(item.pose));
-    const options = [...sources, ...saved()];
+    const options = [...sources, ...dropPoses, ...saved()];
     const key = JSON.stringify(options);
     if (key === optionKey) return;
     optionKey = key;

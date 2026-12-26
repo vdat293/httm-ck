@@ -1,8 +1,10 @@
 """Decode dense labels from the same exposure as the calibrated preview."""
+from itertools import chain
+
 import cv2
 import numpy as np
 
-from test_server.qr_restore import restored_labels
+from test_server.qr_restore import channel_labels, glare_labels, rectified_labels, restored_labels
 from backend.app.ai.decoder import parse_parcel_payload, zxingcpp
 
 
@@ -16,12 +18,18 @@ def detail_codes(jpeg, size, bounds=None):
     sx, sy = image.shape[1] / width, image.shape[0] / height
     x, y, right, bottom = bounds or (0, 0, width, height)
     left, top = round(x*sx), round(y*sy)
-    gray = cv2.cvtColor(image[top:round(bottom*sy), left:round(right*sx)], cv2.COLOR_BGR2GRAY)
+    left, top = max(0, left), max(0, top)
+    if right*sx <= left or bottom*sy <= top:
+        return []
+    crop = image[top:round(bottom*sy), left:round(right*sx)]
+    if crop.size == 0:
+        return []
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
 
-    def read(view, scale):
+    def read(view, scale, *, invert=False):
         results = []
         formats = {"formats": zxingcpp.BarcodeFormat.QRCode} if scale > 1 else {}
-        for symbol in zxingcpp.read_barcodes(view, try_invert=False, try_downscale=False, **formats):
+        for symbol in zxingcpp.read_barcodes(view, try_invert=invert, try_downscale=False, **formats):
             if not symbol.valid or not symbol.text:
                 continue
             code = parse_parcel_payload(symbol.text, str(symbol.format))
@@ -32,9 +40,19 @@ def detail_codes(jpeg, size, bounds=None):
             results.append(code)
         return results
 
-    codes = read(gray, 1)
+    codes = read(gray, 1, invert=True)
+    if not codes and 24 <= min(gray.shape) and gray.size <= 800_000:
+        # Uneven illumination, faint print, inverted labels. Preserve original geometry.
+        background = cv2.GaussianBlur(gray, (0, 0), 9)
+        flat = cv2.divide(gray, np.maximum(background, 1), scale=160)
+        for view in (cv2.normalize(flat, None, 0, 255, cv2.NORM_MINMAX),
+                     cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                                           cv2.THRESH_BINARY, 31, 4)):
+            codes = read(view, 1, invert=True)
+            if codes:
+                break
     if not codes:
-        for symbol, quad in restored_labels(gray):
+        for symbol, quad in chain(rectified_labels(gray), glare_labels(gray), restored_labels(gray)):
             code = parse_parcel_payload(symbol.text, "QR")
             code.symbology = str(symbol.format)
             code.bbox = [(round((left+float(u))/sx), round((top+float(v))/sy)) for u,v in quad]
@@ -53,3 +71,20 @@ def detail_codes(jpeg, size, bounds=None):
                 if codes:
                     return codes
     return []
+
+
+def preview_codes(crop, *, channels_only=False):
+    """Fallback for devices without a separate HD stream."""
+    from backend.app.ai.decoder import decode_image_codes
+
+    codes = [] if channels_only else decode_image_codes(crop)
+    if codes or crop is None or not crop.size:
+        return codes
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    variants = channel_labels(crop) if channels_only else chain(rectified_labels(gray), glare_labels(gray), channel_labels(crop))
+    for symbol, quad in variants:
+        code = parse_parcel_payload(symbol.text, "QR")
+        code.symbology = str(symbol.format)
+        code.bbox = [(round(float(x)), round(float(y))) for x, y in quad]
+        codes.append(code)
+    return codes

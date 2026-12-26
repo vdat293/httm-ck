@@ -1,6 +1,33 @@
-export function drawBoxes(canvas, data, slot) {
+export function drawBoxes(canvas, data, slot, anchors) {
   const ctx = canvas.getContext("2d");
   ctx.clearRect(0, 0, canvas.width, canvas.height);
+  if (anchors) {
+    [canvas.width, canvas.height] = data?.size || [640, 480];
+    ctx.lineWidth = 3;
+    const corners = anchors.conveyor?.corners_px;
+    if (corners) {
+      ctx.strokeStyle = "#52e2b7";
+      ctx.beginPath();
+      [corners.top_left, corners.top_right, corners.bottom_right, corners.bottom_left]
+        .forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y));
+      ctx.closePath();
+      ctx.stroke();
+    }
+    anchors.reference_px?.forEach(([x, y], i) => {
+      ctx.strokeStyle = "#52e2b7";
+      ctx.strokeRect(x - 7, y - 7, 14, 14);
+      const delta = anchors.anchors[i];
+      if (!delta) return;
+      const [a, b] = [x + delta[0], y + delta[1]];
+      ctx.strokeStyle = "#ffce77";
+      ctx.beginPath();
+      ctx.arc(a, b, 5, 0, Math.PI * 2);
+      ctx.moveTo(a, b);
+      ctx.lineTo(x, y);
+      ctx.stroke();
+    });
+    return;
+  }
   if (!data?.observing || !data.size || data.scan_slot !== slot) return;
   if (canvas.width !== data.size[0] || canvas.height !== data.size[1]) {
     [canvas.width, canvas.height] = data.size;

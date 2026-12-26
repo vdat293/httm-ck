@@ -2,6 +2,7 @@ import { useEffect, useState, useRef } from "react";
 import { api } from "../controllers/lineApi.js";
 import { drawBoxes } from "../controllers/drawBoxes.js";
 import { useLine } from "../controllers/useLine.js";
+import { Advisor, DifficultAngle } from "./LineAdvisor.jsx";
 import "./Line.css";
 
 const names = {
@@ -68,10 +69,10 @@ function stateText(d, active, awaiting, reason) {
   }[d.pick_state] || "Đang chạy tự động";
 }
 
-function Camera({ data, slot, cam, disabled, onChange, message }) {
+function Camera({ data, slot, cam, disabled, onChange, message, anchors }) {
   const canvas = useRef(null);
   const [failed, setFailed] = useState(false);
-  useEffect(() => { drawBoxes(canvas.current, data, slot); }, [data, slot]);
+  useEffect(() => { drawBoxes(canvas.current, data, slot, anchors); }, [data, slot, anchors]);
   useEffect(() => {
     if (!failed) return;
     const timer = setTimeout(() => setFailed(false), 1500);
@@ -234,7 +235,11 @@ async function downloadProfile(slot) {
 }
 
 export default function Line({ admin }) {
-  const { data, cam, config, scanError, slot, setCamera, refresh } = useLine();
+  const { data, cam, config, scanError, slot, setCamera, refresh, mode, setMode, liftQr, setLift, query } = useLine(admin);
+  const [advisor, setAdvisor] = useState(false);
+  const [anchors, setAnchors] = useState(null);
+  const localAdmin = admin && ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
+  const canAnalyze = localAdmin && data?.online && cam?.active && !data.mode && !data.testing && data.belt === "STOPPED";
   const [pending, setPending] = useState("");
   const [error, setError] = useState("");
   const [feedback, setFeedback] = useState("");
@@ -265,7 +270,8 @@ export default function Line({ admin }) {
   function toggle() {
     setStopMessage("");
     run("toggle", async () => {
-      await api(active ? "line/stop" : "line/start?slot=" + slot, "POST");
+      if (active) await api("line/stop", "POST");
+      else await api("line/start?" + query, "POST", undefined, localAdmin && mode === "box" && advisor);
     });
   }
 
@@ -323,6 +329,28 @@ export default function Line({ admin }) {
         {admin && <button id="exportBtn" disabled={!!pending} onClick={() => run("export", () => downloadProfile(slot))}>Xuất báo cáo JSON</button>}
         <p id="estopMsg" role="alert">{stopMessage}</p>
       </div>
+      <div className="lineOptions row">
+        <label>Chế độ gắp
+          <select id="pickMode" value={mode} disabled={!!pending || active || !admin || slot !== 0}
+            onChange={event => { setMode(event.target.value); setError(""); }}>
+            <option value="box">Hộp IR · Auto liên tục</option>
+            <option value="pick">Theo cấu hình đã dạy</option>
+          </select>
+        </label>
+        <label hidden={mode !== "box"}>Xử lý QR
+          <select id="boxLiftQr" value={liftQr} disabled={!!pending || active || !admin}
+            onChange={event => { setLift(event.target.value); setError(""); }}>
+            <option value="fallback">Nâng đọc lại, nếu lỗi đưa vào ERR</option>
+            <option value="off">Đưa thẳng vào ERR khi lỗi</option>
+            <option value="verify">Đối chiếu QR sau khi nâng</option>
+          </select>
+        </label>
+        {admin && slot !== 0 && <small>Chọn Camera 1 để dùng Hộp IR.</small>}
+        {data?.qr_ms != null && <small>Đọc QR sau {data.qr_ms} ms</small>}
+      </div>
+      {localAdmin && <Advisor key={slot} slot={slot} enabled={canAnalyze} blocked={config?.ready === false || !!data?.fault}
+        setAnchors={setAnchors} advisor={advisor} setAdvisor={setAdvisor} active={active} />}
+      <DifficultAngle info={data?.difficult_angle} active={active} />
       <details className="manual">
         <summary>Vận hành thủ công</summary>
         <p>Quan sát trực tiếp vùng làm việc và dừng băng trước khi di chuyển tay gắp.</p>
@@ -351,6 +379,7 @@ export default function Line({ admin }) {
       </div>
       <div className="layout">
         <Camera data={data} cam={cam} slot={slot} disabled={!!pending || active} message={message}
+          anchors={canAnalyze && anchors?.slot === slot ? anchors.measurements : null}
           onChange={value => { setError(""); setCamera(value); }} />
         <Journal data={data} parcel={selected ? data.latest : null} />
       </div>

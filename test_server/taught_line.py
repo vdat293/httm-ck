@@ -12,7 +12,7 @@ from test_server.teach import MAX_OFFSET, match_trial, normalize_cylinder
 from test_server.view_alignment import check_view, project, rectify, same_camera_model
 
 
-AUTO_BELT_SPEED_PCT = 75
+AUTO_BELT_SPEED_PCT = 70
 
 
 class PoseFit:

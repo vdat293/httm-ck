@@ -9,7 +9,7 @@ Thư mục này chứa firmware chính thức và file tham chiếu phần cứn
 - `reference/robot_teaching_web.ino`: File `.ino` mẫu gốc giữ nguyên để đối chiếu sơ đồ chân dây và cấu hình thiết bị.
 
 ## Tóm tắt kết nối phần cứng
-- **PCA9685 (I2C `0x40`):** `SDA = GPIO 8`, `SCL = GPIO 9` → 6 servo ở kênh `{0,1,2,3,7,5}` (servo 4 xoay kẹp ở kênh 7 vì giắc đã dời khi tìm lỗi ngày 10/12/2026), xung `470..2400 µs`, riêng vai (servo 35 kg) `1000..2000 µs`:
+- **PCA9685 (I2C `0x40`):** `SDA = GPIO 8`, `SCL = GPIO 9` → 6 servo ở kênh `{0,1,2,3,5,4}` (S4 xoay kẹp ở kênh 5, S5 đóng mở kẹp ở kênh 4), xung `470..2400 µs`, riêng vai (servo 35 kg) `1000..2000 µs`:
   - Số servo trong lệnh: `0: Base`, `1: Shoulder`, `2: Elbow`, `3: Wrist`, `4: Tool Rotate`, `5: Gripper`.
   - Đây là mô hình **kẹp đen**. Mô hình **kẹp trắng** dùng `SDA = GPIO 10`, `SCL = GPIO 11` và kênh `{0,1,8,3,4,5}`.
 - **BTS7960 (Động cơ băng tải JGB37-545):** `RPWM = GPIO 2`, `LPWM = GPIO 4` (`R_EN/L_EN = 5V`, PWM 5 kHz 8-bit).
@@ -27,7 +27,7 @@ Các hằng số nằm ở đầu `smart_logistics_esp32.ino`:
 
 | Hằng số | Mặc định | Ý nghĩa |
 | :--- | :--- | :--- |
-| `SDA_PIN`, `SCL_PIN`, `SERVO_CHANNELS` | `8`, `9`, `{0,1,2,3,7,5}` | Đấu nối PCA9685 |
+| `SDA_PIN`, `SCL_PIN`, `SERVO_CHANNELS` | `8`, `9`, `{0,1,2,3,5,4}` | Đấu nối PCA9685 |
 | `SERVO_MIN_US`, `SERVO_MAX_US` | `470`, `2400`; riêng vai `1000`, `2000` | Xung ứng với 0° và 180° của từng khớp |
 | `HOME_DEFINED`, `HOME_ANGLES` | `1`, `{77,77,100,78,90,90}` | Góc HOME của mô hình kẹp đen. Đặt `HOME_DEFINED = 0` để khóa lệnh `HOME` khi chưa có góc phù hợp |
 | `HOME_ON_BOOT` | `0` | `1` để tự về HOME khi khởi động |

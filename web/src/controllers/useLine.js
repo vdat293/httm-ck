@@ -1,13 +1,18 @@
 import { useEffect, useState } from "react";
 import { api } from "./lineApi.js";
 
-export function useLine() {
+export function useLine(admin) {
   const [data, setData] = useState();
   const [camera, setCamera] = useState(0);
+  const [selection, setMode] = useState("box");
+  const [lift, setLift] = useState("fallback");
   const [scanError, setScanError] = useState("");
   const [config, setConfig] = useState(null);
   const [revision, setRevision] = useState(0);
   const slot = data?.mode ? data.slot : camera;
+  const mode = data?.mode || (admin && slot === 0 ? selection : "pick");
+  const liftQr = data?.lift_qr || lift;
+  const query = "slot=" + slot + "&mode=" + mode + (mode === "box" ? "&lift_qr=" + liftQr : "");
   const cam = data?.cameras[slot];
   const check = !!(data?.online && !data.mode && cam?.active);
 
@@ -46,19 +51,19 @@ export function useLine() {
         timer = setTimeout(readiness, 1500);
         return;
       }
-      const result = await api("line/readiness?slot=" + slot)
+      const result = await api("line/readiness?" + query)
         .catch(error => ({ ready: false, message: error.message }));
       if (closed) return;
-      setConfig({ slot, uid: cam.uid, result });
+      setConfig({ query, uid: cam.uid, result });
       timer = setTimeout(readiness, result.ready ? 1800 : 800);
     }
     readiness();
     return () => { closed = true; clearTimeout(timer); };
-  }, [slot, cam?.uid, check, revision]);
+  }, [query, cam?.uid, check, revision]);
 
   return {
-    data, slot, cam, scanError, setCamera,
-    config: check && config?.slot === slot && config.uid === cam.uid ? config.result : null,
+    data, slot, cam, scanError, setCamera, mode, setMode, liftQr, setLift, query,
+    config: check && config?.query === query && config.uid === cam.uid ? config.result : null,
     refresh: () => setRevision(n => n + 1),
   };
 }

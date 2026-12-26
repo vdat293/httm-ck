@@ -124,3 +124,29 @@ def test_remeasure_small_roller_residual_but_reject_persistent_drift(monkeypatch
             with pytest.raises(ValueError):
                 va.align_rails(frame, frame, marks)
         assert not errors
+
+
+def test_tilted_camera_recovers_pick_coordinates_and_rejects_missing_edges(conveyor):
+    store, image = conveyor
+    ref = store.reference(GROUP)
+    transform = np.float64([[.966, -.018, 9], [.025, .914, 18], [0, 0, 1]])
+    moved = cv2.warpPerspective(image, transform, (640, 480))
+    view = check_view(ref, NEW, moved)
+    assert view["state"] == "ok" and view["method"] == "affine", view
+    targets = np.float64([[310, 148], [310, 232], [380, 190]])
+    corrected = project(np.asarray(view["matrix"]), project(transform, targets))
+    assert np.linalg.norm(corrected-targets, axis=1).max() < 2
+    for region in (np.s_[65:128, 420:560], np.s_[340:410, 205:265], np.s_[300:365, 420:560]):
+        damaged = moved.copy()
+        damaged[region] = 0
+        assert check_view(ref, NEW, damaged)["state"] == "blocked"
+
+
+def test_ir_box_compares_registered_coordinates_not_camera_pixels():
+    from test_server.ir_box import compare
+    baseline = dict(aligned_px=[332, 144])
+    samples = [dict(raw_px=[322 + i*10, 156], aligned_px=[332 + i, 145], error_px=1.1) for i in range(3)]
+    assert compare(samples, baseline)["delta_px"] == [1., 1.]
+    samples[-1]["aligned_px"] = [352, 145]
+    with pytest.raises(ValueError):
+        compare(samples, baseline)

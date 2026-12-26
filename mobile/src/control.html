@@ -6,6 +6,12 @@
   </div>
   <p id="machine" role="status">Đang đọc trạng thái…</p>
   <label>Camera<select id="lens"><option value="0">Camera 1</option><option value="1">Camera 2</option></select></label>
+  <label id="pickOptions" hidden>Chế độ gắp
+    <select id="pickMode">
+      <option value="box">Hộp IR · Auto liên tục</option>
+      <option value="pick">Theo cấu hình đã dạy</option>
+    </select>
+  </label>
   <img id="frame" alt="Ảnh trực tiếp từ camera trạm" hidden>
   <p class="muted" id="feed"></p>
   <p class="muted">Chỉ gửi lệnh khi trực tiếp quan sát được vùng làm việc.</p>

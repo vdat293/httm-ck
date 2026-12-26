@@ -1,7 +1,7 @@
 const $ = id => document.getElementById(id);
 const app = globalThis.stationClient;
 const roleNames = { admin: "Chủ quản", manager: "Quản lý", viewer: "Nhân viên · Chỉ xem", disabled: "Đã khóa" };
-const zones = { BAC: "Miền Bắc", TRUNG: "Miền Trung", NAM: "Miền Nam", ERROR: "Cần kiểm tra" };
+const zones = { BAC: "Miền Bắc", TRUNG: "Miền Trung", NAM: "Miền Nam", ERROR: "Cần kiểm tra", ERR: "Khay lỗi", PENDING: "Chờ đọc mã" };
 const outcomes = { success: "Thành công", failed: "Gắp hụt", interrupted: "Gián đoạn", unverified: "Chưa xác minh", pending: "Đang gắp" };
 const states = { MANUAL_REVIEW: "Chờ xử lý", RESOLVED: "Đã xử lý", SORTED: "Đã phân loại", DECODED: "Đã đọc mã", PICK_FAILED: "Gắp chưa đạt" };
 const reasons = { UNREADABLE: "Không đọc được mã", INVALID_ZONE: "Chưa xác định miền", DAMAGED: "Hàng hỏng", CONFLICT_CODES: "Nhiều mã không khớp" };

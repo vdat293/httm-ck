@@ -143,7 +143,7 @@ def test_guided_controller_waits_for_open_and_honours_stop(training, monkeypatch
     frame = photo("before")
     ctrl.frame = lambda: (frame, time.time())
     monkeypatch.setattr(vision, "locate", lambda _: dict(status="located", center_px=[320,190], parcel=[]))
-    monkeypatch.setattr(pc, "read_zone", lambda *_: "NAM")
+    monkeypatch.setattr(pc, "read_zone", lambda *_: ("NAM", "NAM-001"))
     monkeypatch.setattr(vg, "approved_references", lambda *_: [(1, measurement())])
     sent, calls = [], []
     entered, release = Event(), Event()

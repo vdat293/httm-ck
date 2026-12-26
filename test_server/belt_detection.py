@@ -384,9 +384,18 @@ def belt_glare(image, bbox, *, weak_detection=False):
     if (belt.mean() > .25 and light.mean() > .50 and (belt | light).mean() > .97
             and (v < 90).mean() < .003 and (v < 65).mean() < .0005):
         return True
+    if min(v.shape) >= 50:
+        dy, dx = (n // 5 for n in v.shape)
+        core = np.s_[dy:-dy, dx:-dx]
+        # A blown-out lamp reflection on the green belt has a nearly pure white
+        # core with zero dark print/QR pixels, even when YOLO confidence is high.
+        if (belt.mean() >= .20 and light.mean() >= .40 and (belt | light).mean() >= .88
+                and (v < 70).mean() < .001 and light[core].mean() >= .90
+                and (belt | light)[core].mean() >= .99):
+            return True
     # A weak, rotated reflection box may include part of the rail or the
     # neighbouring parcel at its rim. Require a bright, texture-free core.
-    if not weak_detection or min(v.shape) < 60 or belt.mean() < .40 or (v < 70).mean() > .005:
+    if not weak_detection or min(v.shape) < 60 or belt.mean() < .25 or (v < 70).mean() > .005:
         return False
     dy, dx = (n // 5 for n in v.shape)
     core = np.s_[dy:-dy, dx:-dx]
@@ -474,7 +483,10 @@ class ParcelOBBLocator:
         clss = obb_res.cls.cpu().numpy().astype(int)
 
         for corners, score, cls_id in zip(xyxyxyxy, confs, clss):
-            pts = np.asarray(corners, dtype=np.float32).reshape(4, 2)
+            raw_pts = np.asarray(corners, dtype=np.float32).reshape(4, 2)
+            raw_cx = float(np.mean(raw_pts[:, 0]))
+            raw_cy = float(np.mean(raw_pts[:, 1]))
+            pts = raw_pts.copy()
             pts[:, 0] = np.clip(pts[:, 0], 0, w - 1)
             pts[:, 1] = np.clip(pts[:, 1], 0, h - 1)
             cx = float(np.mean(pts[:, 0]))
@@ -490,14 +502,26 @@ class ParcelOBBLocator:
             if reject_glare and belt_glare(image, (x1,y1,x2,y2), weak_detection=score < .80):
                 continue
             margin = 6
-            is_partial = x1 <= margin or y1 <= margin or x2 >= w - margin or y2 >= h - margin
+            clipped_edges = {
+                "left": x1 <= margin,
+                "top": y1 <= margin,
+                "right": x2 >= w - margin,
+                "bottom": y2 >= h - margin,
+            }
+            is_partial = any(clipped_edges.values())
+            clipped_top = clipped_edges["top"] and not (
+                clipped_edges["left"] or clipped_edges["right"] or clipped_edges["bottom"]
+            )
             obb_pts, angle_deg = _contour_obb(contour)
             top_center, _ = _bright_top_center(image, contour, kernel, 100.0, area)
             cls_name = str(names.get(int(cls_id), f"class_{cls_id}"))
             info: dict[str, Any] = {
                 "status": "partial" if is_partial else "located",
                 "partial": is_partial,
+                "clipped_top": clipped_top,
+                "clipped_edges": clipped_edges,
                 "center_px": [cx, cy],
+                "raw_center_px": [raw_cx, raw_cy],
                 "bbox": [x1, y1, x2, y2],
                 "obb": obb_pts,
                 "angle_deg": angle_deg,
@@ -509,6 +533,28 @@ class ParcelOBBLocator:
             if top_center is not None:
                 info["top_center_px"] = top_center
             detected.append((info, contour))
+
+        # Class-agnostic NMS so one parcel predicted as both parcel_ok & parcel_damaged never triggers "multiple".
+        if len(detected) > 1:
+            detected.sort(key=lambda pair: pair[0]["confidence"], reverse=True)
+            kept: list[tuple[dict[str, Any], np.ndarray]] = []
+            for item in detected:
+                ax1, ay1, ax2, ay2 = item[0]["bbox"]
+                a_area = max(1.0, float((ax2 - ax1) * (ay2 - ay1)))
+                duplicate = False
+                for prev in kept:
+                    bx1, by1, bx2, by2 = prev[0]["bbox"]
+                    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+                    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+                    if ix2 > ix1 and iy2 > iy1:
+                        inter = float((ix2 - ix1) * (iy2 - iy1))
+                        b_area = max(1.0, float((bx2 - bx1) * (by2 - by1)))
+                        if inter / max(1.0, a_area + b_area - inter) > 0.50:
+                            duplicate = True
+                            break
+                if not duplicate:
+                    kept.append(item)
+            detected = kept
 
         if not detected:
             return {"status": "empty", "objects": [], "detector": "yolo_obb"}
@@ -541,6 +587,7 @@ class ParcelOBBLocator:
             return {
                 "status": "partial",
                 "bbox": info["bbox"],
+                "clipped_top": info.get("clipped_top", False),
                 "objects": objects,
                 "selected_index": chosen_idx,
                 "detector": "yolo_obb",

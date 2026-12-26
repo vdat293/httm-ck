@@ -172,3 +172,25 @@ def test_six_angle_target_cannot_resume_after_stop(monkeypatch):
     response = TestClient(server._station).post("/api/pick/move-pose", json={"pose": [20]*6})
     assert response.status_code == 409
     assert len(sent) == 1 and not uart.arm_busy
+
+
+def test_smooth_capability_keeps_gripper_until_arm_arrives(monkeypatch):
+    uart = server.SerialManager()
+    uart.connected = True
+    uart.belt_state = "STOPPED"
+    uart._parse_rx("ARM:CAPS:XYZ1:SMOOTH1")
+    monkeypatch.setattr(server, "serial_mgr", uart)
+    commands = []
+
+    async def reply(command=None, prefix=None, expected=None, **kwargs):
+        if command is None:
+            return [77, 77, 100, 78, 90, 90]
+        commands.append(command)
+        return expected
+
+    uart.read_pose = reply
+    client = TestClient(server._station)
+    assert client.post("/api/pick/move-pose", json={"pose": [74, 38, 40, 129, 90, 55]}).is_success
+    assert commands == ["ARM:SMOOTH:74,38,40,129,90,90", "SERVO:5:55"]
+    uart._parse_rx("ARM:CAPS:XYZ1")
+    assert not uart.arm_smooth_ready

@@ -191,6 +191,12 @@ def parse_parcel_payload(raw_text: str | None, code_type: str = "QR") -> Decoded
         except json.JSONDecodeError:
             pass
 
+    # Compact routing label. Do not join a demo recipient by tracking ID.
+    compact = re.fullmatch(r"([0-9]{6}):(BAC|TRUNG|NAM)", cleaned)
+    if compact:
+        tracking, zone = compact.groups()
+        return _parse_record(cleaned, method, {"id": tracking, "zone": zone}, "STRING")
+
     # 2. Mã vận đơn tra cùng dữ liệu với QR trên tem.
     listed = _shipment_catalog().get(cleaned)
     if listed is not None:
