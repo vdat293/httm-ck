@@ -19,6 +19,7 @@ from backend.app.ai.decoder import (
 )
 from test_server.detail_qr import detail_codes, preview_codes as decode_image_codes
 from test_server.belt_detection import BeltVision, ParcelOBBLocator, belt_glare
+from test_server.box_line import BoxLine, detect_belt_geometry
 from test_server.picking import ZONES, PickSetup, PickVision
 
 
@@ -614,6 +615,55 @@ def _assign_live_code_boxes(
         else:
             unmatched_boxes.append(box)
     return per_parcel, unmatched_boxes
+
+
+def _visible_parcel(image: np.ndarray, parcel: dict[str, Any]) -> bool:
+    confidence = parcel.get("confidence", 1)
+    if belt_glare(image, parcel["bbox"], weak_detection=confidence < .80):
+        return False
+    if confidence < .60 and not parcel.get("partial") and parcel.get("obb"):
+        # A single narrow finger of the gripper can trigger the parcel detector.
+        sides = np.linalg.norm(np.diff(np.float32(parcel["obb"]), axis=0), axis=1)
+        if sides.min() < .40 * sides.max():
+            return False
+    if confidence < .80:
+        # The lamp at the rail has a dark rim but no print in its bright core.
+        x, y, r, b = parcel["bbox"]
+        dx, dy = (r-x)//5, (b-y)//5
+        core = image[y+dy:b-dy, x+dx:r-dx]
+        if core.size and (core.min(axis=2) > 235).mean() > .42 and (core.max(axis=2) < 85).mean() < .01:
+            return False
+    return True
+
+
+def line_overlay(image: np.ndarray) -> dict[str, Any]:
+    """Current geometry only. Never vote, count a lifted parcel or change a pick target."""
+    h, w = image.shape[:2]
+    parcels = [p for p in _detect_parcels(image, detector="yolo") if _visible_parcel(image, p)]
+    if not parcels:
+        belt = detect_belt_geometry(image)
+        found = BoxLine._locate_belt_opencv(image, belt) if belt["visible"] else None
+        if found:
+            points = np.rint(found["raw"]).astype(np.int32)
+            points = np.clip(points, (0, 0), (w - 1, h - 1))
+            parcels.append(dict(obb=points.tolist(), detector="opencv_belt",
+                                bbox=[*points.min(0).tolist(), *points.max(0).tolist()]))
+
+    # Small metal fasteners on the gripper resemble QR finder patterns.
+    boxes = [b for b in _detect_live_code_boxes(image)
+             if (b["class"] == "qr_code" or b.get("confidence", 0) >= .60)
+             and cv2.contourArea(np.float32(b["bbox"])) >= .003 * w * h]
+    if not boxes:
+        # Geometry can still be recovered without a model or a decodable payload.
+        ok, quads = cv2.QRCodeDetector().detectMulti(image)
+        if ok:
+            boxes = [{"bbox": np.rint(q).astype(int).tolist(), "source": "finder", "class": "qr_code"}
+                     for q in quads if np.isfinite(q).all() and cv2.isContourConvex(q)]
+    assigned, unmatched = _assign_live_code_boxes(boxes, parcels)
+    objects = [dict(obb=p.get("obb"), bbox=p["bbox"], partial=p.get("partial", False),
+                    candidate=p.get("detector") == "opencv_belt" or p.get("confidence", 1) < .60,
+                    live_code_boxes=local) for p, local in zip(parcels, assigned)]
+    return dict(status="ready", frame_size=[w, h], objects=objects, unmatched_live_boxes=unmatched)
 
 
 def analyze_detach_frame(

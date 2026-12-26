@@ -3,6 +3,7 @@ import time
 
 import cv2
 import numpy as np
+import pytest
 import zxingcpp
 from fastapi.testclient import TestClient
 
@@ -225,3 +226,49 @@ def test_detach_and_detach_train_endpoints(monkeypatch, tmp_path):
     assert client.delete(f"/api/detach-train/item/{item_id}").json()["counts"]["total"] == 2
     assert client.delete("/api/detach-train/clear?category=empty").json()["removed"] == 2
     assert client.get("/api/detach-train/list").json()["counts"]["total"] == 0
+
+
+def test_overlay_tracks_unreadable_qr_without_decoding_or_counting(monkeypatch):
+    frame = np.full((480, 640, 3), 120, np.uint8)
+    camera = server.DualCameraManager()
+    camera.uids[0] = "test-camera"
+    camera.latest_jpeg[0] = _jpeg(frame)
+    camera.last_frame_ts[0] = time.time()
+    monkeypatch.setattr(server, "dual_cam", camera)
+    monkeypatch.setattr(server, "_run_detach_on_slot", lambda *a, **k: pytest.fail("must not decode"))
+    parcel = dict(obb=[[50, 40], [220, 40], [220, 200], [50, 200]],
+                  bbox=[50, 40, 220, 200], confidence=.43)
+    monkeypatch.setattr(detach_mod, "_detect_parcels", lambda *a, **k: [parcel])
+    qr = {"class": "qr_code", "bbox": [[80, 60], [150, 60], [150, 130], [80, 130]]}
+    orphan = {"class": "qr_code", "bbox": [[400, 60], [470, 60], [470, 130], [400, 130]]}
+    screw = {"class": "qr_code", "bbox": [[0, 0], [15, 0], [15, 15], [0, 15]]}
+    monkeypatch.setattr(detach_mod, "_detect_live_code_boxes", lambda im: [qr, orphan, screw])
+    client = TestClient(server._station)
+    before = server.batch_scan.count
+    data = client.get("/api/detach/live?slot=0&overlay_only=true").json()
+    assert data["objects"][0]["candidate"] and data["objects"][0]["live_code_boxes"] == [qr]
+    assert data["unmatched_live_boxes"] == [orphan]
+    assert "tracking_code" not in data["objects"][0] and server.batch_scan.count == before
+    assert client.get("/api/detach/live", params={"overlay_only": True, "after": data["frame_time"]}).json()["status"] == "unchanged"
+
+
+def test_overlay_finds_qr_without_parcel_or_weights(monkeypatch):
+    monkeypatch.setattr(detach_mod, "_detect_live_code_boxes", lambda im: [])
+    monkeypatch.setattr(detach_mod, "_detect_parcels", lambda *a, **k: [])
+    image = np.full((480, 640, 3), 255, np.uint8)
+    _paste_qr(image, _make_qr("CAMERA-ONLY", scale=6), 320, 240)
+    result = detach_mod.line_overlay(image)
+    assert not result["objects"]
+    assert result["unmatched_live_boxes"][0]["source"] == "finder"
+
+
+def test_overlay_belt_candidate_disappears_when_empty(monkeypatch):
+    monkeypatch.setattr(detach_mod, "_detect_live_code_boxes", lambda im: [])
+    monkeypatch.setattr(detach_mod, "_detect_parcels", lambda *a, **k: [])
+    image = np.full((480, 640, 3), (90, 135, 48), np.uint8)
+    cv2.rectangle(image, (180, 100), (320, 245), (28, 30, 22), -1)
+    result = detach_mod.line_overlay(image)
+    assert result["objects"][0]["candidate"] and not result["objects"][0]["live_code_boxes"]
+    image[:] = (90, 135, 48)
+    result = detach_mod.line_overlay(image)
+    assert not result["objects"] and not result["unmatched_live_boxes"]

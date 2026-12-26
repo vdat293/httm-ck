@@ -1,5 +1,6 @@
 import { useEffect, useState, useRef } from "react";
 import { api } from "../controllers/lineApi.js";
+import { useCameraOverlay } from "../controllers/useCameraOverlay.js";
 import { drawBoxes } from "../controllers/drawBoxes.js";
 import { useLine } from "../controllers/useLine.js";
 import { Advisor, DifficultAngle } from "./LineAdvisor.jsx";
@@ -72,13 +73,14 @@ function stateText(d, active, awaiting, reason) {
 function Camera({ data, slot, cam, disabled, onChange, message, anchors }) {
   const canvas = useRef(null);
   const [failed, setFailed] = useState(false);
-  useEffect(() => { drawBoxes(canvas.current, data, slot, anchors); }, [data, slot, anchors]);
   useEffect(() => {
     if (!failed) return;
     const timer = setTimeout(() => setFailed(false), 1500);
     return () => clearTimeout(timer);
   }, [failed]);
   const live = cam?.active && !failed;
+  const overlay = useCameraOverlay(slot, cam?.uid, !!live && !anchors);
+  useEffect(() => { drawBoxes(canvas.current, data, slot, anchors, overlay); }, [data, slot, anchors, overlay]);
   return (
     <section>
       <div className="panelHead">

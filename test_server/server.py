@@ -56,7 +56,7 @@ from test_server.belt_detection import (
     locate_parcel_smart,
 )
 from test_server.detail_qr import detail_codes, preview_codes
-from test_server.detach import ParcelTracker, analyze_detach_frame
+from test_server.detach import ParcelTracker, analyze_detach_frame, line_overlay
 from test_server.detach_train import DEFAULT_CAPTURE_DIR, RealCaptureStore
 from test_server.pick_controller import PickController, read_zone
 from test_server.box_line import (
@@ -3586,8 +3586,10 @@ def detach_live(
     rescue_crop: bool = True,
     confirm_reads: int = 2,
     max_attempts: int = 5,
+    overlay_only: bool = False,
 ):
     slot = _validate_slot(slot)
+    uid = dual_cam.uids[slot]
     jpeg, timestamp = dual_cam.latest_frame(slot)
     if jpeg is None or time.time() - timestamp > 2.0:
         return {"status": "offline", "slot": slot, "camera_uid": dual_cam.uids[slot]}
@@ -3596,6 +3598,11 @@ def detach_live(
     image = decode_jpeg(jpeg)
     if image is None:
         return {"status": "offline", "slot": slot, "camera_uid": dual_cam.uids[slot]}
+    if overlay_only:
+        overlay = line_overlay(image)
+        if uid != dual_cam.uids[slot] or time.time() - timestamp > .65:
+            return {"status": "offline", "slot": slot, "camera_uid": uid}
+        return {**overlay, "slot": slot, "frame_time": timestamp, "camera_uid": uid}
     result = _run_detach_on_slot(
         slot,
         image,
