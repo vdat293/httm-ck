@@ -3791,7 +3791,7 @@ def mobile_snapshot():
     }
 
 
-def create_service(port):
+def create_service(port, *, local_dashboard=False):
     from test_server.mobile_auth import Accounts
     from test_server.mobile_view import mobile_app
     global parcel_history
@@ -3802,10 +3802,11 @@ def create_service(port):
     if not any(role == "admin" for _, role in accounts.list_users()):
         raise RuntimeError("Chạy quan_ly_mobile.bat để tạo tài khoản chủ quản.")
     parcel_history = ParcelHistory()
-    return mobile_app(_station, mobile_snapshot, port, accounts=accounts, history=parcel_history)
+    return mobile_app(_station, mobile_snapshot, port, accounts=accounts, history=parcel_history,
+                      local_dashboard=local_dashboard)
 
 
-# Keep imports free of device and account I/O. Both ASGI and .bat use the same access checks.
+# External ASGI deployments may sit behind a proxy. Require login there.
 _service = None
 
 
@@ -3826,5 +3827,9 @@ if __name__ == "__main__":
     cert, key = certificate(addresses() if mobile else [])
     if mobile:
         print_mobile_urls(port)
-    uvicorn.run(app, host="0.0.0.0" if mobile else "127.0.0.1", port=port, timeout_graceful_shutdown=3,
+    local_dashboard = os.environ.get("HTTM_REQUIRE_LOGIN", "0") == "0"
+    if local_dashboard:
+        print(f"Dashboard toàn quyền tại máy chủ: https://127.0.0.1:{port}/")
+    uvicorn.run(create_service(port, local_dashboard=local_dashboard), host="0.0.0.0" if mobile else "127.0.0.1",
+                port=port, timeout_graceful_shutdown=3,
                 proxy_headers=False, ssl_certfile=cert, ssl_keyfile=key)

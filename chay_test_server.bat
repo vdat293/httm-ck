@@ -14,7 +14,8 @@ if "%~1"=="accounts" (
   pause
   exit /b
 )
-echo Dang chay test_server tai "https://localhost:%TEST_SERVER_PORT%/" ...
+echo Web may tinh: https://127.0.0.1:%TEST_SERVER_PORT%/
+if "%HTTM_MOBILE%"=="1" echo Ket noi app dien thoai: https://127.0.0.1:%TEST_SERVER_PORT%/mobile/connect
 "%PY%" -X utf8 test_server\server.py
 echo.
 echo Server da dung. Nhan phim bat ky de dong cua so.

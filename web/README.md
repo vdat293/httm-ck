@@ -6,9 +6,11 @@ Giao diện giám sát và điều khiển hệ thống phân loại bưu kiện
 
 Chuẩn bị môi trường Python của trạm, Node.js và npm. Bản này đã được thử với Node.js 26.13.1 và npm 11.20.0.
 
-1. Chạy [chay_test_server.bat](../chay_test_server.bat) từ thư mục dự án. Khi cần build, [web_build.py](../test_server/web_build.py) tự chạy `npm ci` nếu thiếu thư viện hoặc tệp khóa đã thay đổi, rồi chạy `npm run build`. Lần cài đầu cần kết nối đến npm.
-2. Khi FastAPI khởi động xong, làm theo [hướng dẫn chứng chỉ và tài khoản](../mobile/README.md) rồi [đăng nhập](https://127.0.0.1:8099/mobile/). Chủ quản và quản lý chọn **Vận hành tay gắp**. Nhân viên có quyền xem trạng thái và lịch sử. Nếu có đặt `TEST_SERVER_PORT`, dùng cổng đã chọn.
+1. Chạy [chay_web.bat](../chay_web.bat) từ thư mục dự án. Khi cần build, [web_build.py](../test_server/web_build.py) tự chạy `npm ci` nếu thiếu thư viện hoặc tệp khóa đã thay đổi, rồi chạy `npm run build`. Lần cài đầu cần kết nối đến npm.
+2. Khi FastAPI khởi động xong, làm theo [hướng dẫn chứng chỉ](../mobile/README.md) rồi [mở trang web](https://127.0.0.1:8099/). Dashboard tại `127.0.0.1` hoặc `localhost` trên đúng cổng HTTPS của trạm mở thẳng với toàn quyền. Chọn **Máy chủ · Toàn quyền** để xem lịch sử và quản lý tài khoản. Nếu có đặt `TEST_SERVER_PORT`, dùng cổng đã chọn. Khóa màn hình khi rời máy.
 3. Để giám sát từ điện thoại, dùng [chế độ di động](../mobile/README.md). Chỉ chạy một tiến trình điều khiển thiết bị tại một thời điểm.
+
+Web qua IP mạng, app, Vite và máy chủ ASGI bên ngoài vẫn yêu cầu đăng nhập theo quyền. Khi dùng proxy, đường hầm hoặc ADB reverse, đặt `HTTM_REQUIRE_LOGIN=1` trước khi chạy trạm vì kết nối chuyển tiếp có thể đến từ địa chỉ cục bộ.
 
 ## Đồng bộ Hộp IR
 
@@ -18,6 +20,8 @@ Trên Camera 1, tài khoản chủ quản có thể chọn [Hộp IR và cách x
 
 | Đường dẫn | Chức năng | Mã nguồn |
 | --- | --- | --- |
+| `/login` | Đăng nhập web | [Access.jsx](src/pages/Access.jsx) |
+| `/account` | Giám sát, lịch sử, quản lý tài khoản và đăng xuất | [Access.jsx](src/pages/Access.jsx) |
 | `/` | Vận hành, xem camera và nhật ký, đánh giá lần gắp | [Line.jsx](src/pages/Line.jsx) |
 | `/console` | Thiết lập camera, băng chuyền, servo và UART | [Console.jsx](src/pages/Console.jsx) |
 | `/teach` | Dạy điểm gắp và lưu mẫu | [Teach.jsx](src/pages/Teach.jsx) |
@@ -35,7 +39,7 @@ npm.cmd run lint
 npm.cmd run build
 ```
 
-Khi chỉnh sửa, giữ FastAPI đang chạy và mở một cửa sổ khác trong `web` để chạy `npm.cmd run dev`. Mở địa chỉ Vite in ra. Vite dùng chứng chỉ HTTPS do trạm tạo tự động, chuyển tiếp `/mobile`, `/api` và `/ws` tới FastAPI trên máy tính. Đăng nhập tại `/mobile/` trên cổng Vite. Khi dùng chứng chỉ riêng, chạy build và mở trực tiếp FastAPI. Nếu FastAPI gắn với thiết bị thật, các nút ở bản phát triển cũng gửi lệnh thật. Tải lại trang sau khi sửa mã vì dự án đã tắt HMR để tránh tạo nhiều kết nối thiết bị.
+Khi chỉnh sửa, giữ FastAPI đang chạy và mở một cửa sổ khác trong `web` để chạy `npm.cmd run dev`. Mở địa chỉ Vite in ra. Vite dùng chứng chỉ HTTPS do trạm tạo tự động, chuyển tiếp `/web`, `/api` và `/ws` tới FastAPI trên máy tính. Đăng nhập tại `/login` trên cổng Vite. Khi dùng chứng chỉ riêng, chạy build và mở trực tiếp FastAPI. Nếu FastAPI gắn với thiết bị thật, các nút ở bản phát triển cũng gửi lệnh thật. Tải lại trang sau khi sửa mã vì dự án đã tắt HMR để tránh tạo nhiều kết nối thiết bị.
 
 [App.jsx](src/App.jsx) dùng chung thanh điều hướng. Mỗi trang tải riêng mã JavaScript và CSS của mình. Khi chuyển trang, trình duyệt đóng tài liệu cũ và các luồng đang mở. Các module trong [controllers](src/controllers/) giữ logic giao tiếp thiết bị, xử lý ảnh và cập nhật canvas. Vite tạo HTML cho từng trang trước khi FastAPI phục vụ. Chỉnh sửa trong `src`, thư mục `dist` sẽ được tạo lại khi build.
 

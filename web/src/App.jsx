@@ -19,12 +19,13 @@ export function Station({ page, Panel }) {
     let closed = false, timer;
     async function verify() {
       try {
-        const response = await fetch("/mobile/me", { cache: "no-store", signal: AbortSignal.timeout(5000) });
-        if (response.status === 401) return location.replace("/mobile/");
+        const response = await fetch("/web/me", { cache: "no-store", signal: AbortSignal.timeout(5000) });
+        if (response.status === 401) return location.replace("/login?next=" + page.path);
+        if (!response.ok) throw Error();
         const next = await response.json();
         if (closed) return;
         if (next.role !== "admin" && (page.path !== "/" || next.role !== "manager")) {
-          return location.replace("/mobile/");
+          return location.replace(next.role === "manager" ? "/" : "/account");
         }
         setAccount(next);
       } catch {
@@ -45,8 +46,9 @@ export function Station({ page, Panel }) {
               <a key={path} href={path} aria-current={page.path === path ? "page" : undefined}>{title}</a>
             ))}
           </nav>
-          <a className="profile" href="/mobile/" title="Giám sát, tài khoản và đăng xuất">
-            {account ? account.name + " · " + (account.role === "admin" ? "Chủ quản" : "Quản lý") : "Tài khoản"}
+          <a className="profile" href="/account" title="Giám sát và quản lý tài khoản">
+            {account?.local ? "Máy chủ · Toàn quyền" :
+              account ? account.name + " · " + (account.role === "admin" ? "Chủ quản" : "Quản lý") : "Tài khoản"}
           </a>
         </div>
       </div>

@@ -15,7 +15,7 @@ function developmentServer() {
     https: { cert: readFileSync(directory + "station.pem"), key: readFileSync(directory + "station.key") },
     hmr: false,
     proxy: {
-      "/mobile": { target, agent },
+      "/web": { target, agent },
       "/api": { target, agent },
       "/ws": { target, agent, ws: true },
     },

@@ -64,6 +64,7 @@ if __name__ == "__main__":
     def stop():
         return {"ok": True}
 
-    service = mobile_app(station, snapshot, port, accounts=accounts, history=store)
+    service = mobile_app(station, snapshot, port, accounts=accounts, history=store,
+                         local_dashboard="--local-dashboard" in sys.argv[3:])
     uvicorn.run(service, host="127.0.0.1", port=port, ssl_certfile=cert, ssl_keyfile=key, proxy_headers=False,
                 log_level="warning")

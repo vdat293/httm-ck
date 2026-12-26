@@ -14,7 +14,7 @@ def ensure_web_build():
     lock = WEB / "package-lock.json"
     inputs = [lock, WEB / "package.json", WEB / "index.html", WEB / "vite.config.js"]
     inputs.extend(p for p in (WEB / "src").rglob("*") if p.is_file())
-    outputs = [DIST / f"{page}.html" for page in PAGES]
+    outputs = [DIST / f"{page}.html" for page in (*PAGES, "access")]
     if all(p.is_file() for p in outputs) and (DIST / "assets").is_dir():
         if min(p.stat().st_mtime_ns for p in outputs) >= max(p.stat().st_mtime_ns for p in inputs):
             return

@@ -4,6 +4,7 @@ import { pages, Station } from "./App.jsx";
 
 // FastAPI serves these documents directly. Device access starts only in the browser.
 const template = await readFile("dist/index.html", "utf8");
+await writeFile("dist/access.html", template);
 const manifest = JSON.parse(await readFile("dist/.vite/manifest.json", "utf8"));
 for (const page of pages) {
   const { default: Panel } = await page.load();

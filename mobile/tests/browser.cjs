@@ -50,6 +50,9 @@ async function check(engine, device, index) {
     await page.waitForSelector("#estopMsg:has-text('Đã gửi')");
     await checkWidth();
     await page.click("a.profile");
+    await page.waitForURL(origin+"/account");
+    await page.waitForSelector(".account table");
+    await page.goto(origin+"/mobile/");
     await page.waitForSelector("#report");
     assert.equal(await page.textContent("#total"),"12");
     assert.deepEqual(await page.locator(".zones b").allTextContents(),["3","3","4","2"]);
@@ -139,7 +142,10 @@ async function check(engine, device, index) {
     assert.equal(await page.locator(".station nav a").count(),6);
     await checkWidth();
     await page.click("a.profile");
-    await page.click("#logout");
+    await page.waitForURL(origin+"/account");
+    await page.click(".account aside form button");
+    await page.waitForURL(origin+"/login");
+    await page.goto(origin+"/mobile/");
     await page.waitForSelector("#credentials");
     await page.reload();
     await page.waitForSelector("#credentials");

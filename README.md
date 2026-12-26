@@ -10,7 +10,16 @@ Hệ thống tự động phát hiện, kiểm tra ngoại quan, nhận diện *
 
 ## Chạy các file `.bat` trên Windows và macOS
 
-Trên **Windows**, mở file `.bat` như trước. Trên **macOS**, mở Terminal tại thư mục gốc của dự án và thêm `sh` trước tên file. Ví dụ, chạy `sh chay_test_server.bat` rồi mở [trang đăng nhập](https://127.0.0.1:8099/mobile/). Không cần đổi đuôi file hay cấp quyền thực thi cho các file `.bat`.
+Trên **Windows**, mở một trong hai tệp dưới đây. Trên **macOS**, mở Terminal tại thư mục gốc và thêm `sh` trước tên tệp.
+
+| Nhu cầu | Tệp khởi chạy | Mở trên máy tính |
+| --- | --- | --- |
+| Web trên máy tính | [chay_web.bat](chay_web.bat) | [Trang web vận hành](https://127.0.0.1:8099/) |
+| App điện thoại, có thể dùng cùng web | [chay_mobile.bat](chay_mobile.bat) | [Mã QR để kết nối app](https://127.0.0.1:8099/mobile/connect) |
+
+Trên máy chủ, mở [dashboard](https://127.0.0.1:8099/) bằng `127.0.0.1` hoặc `localhost` để vào thẳng với toàn quyền. Khóa màn hình khi rời máy. App, trang `/mobile/` và web qua địa chỉ IP mạng nội bộ vẫn yêu cầu đăng nhập. Khi dùng ADB reverse, đường hầm hoặc proxy cục bộ, đặt `HTTM_REQUIRE_LOGIN=1` trước khi khởi chạy để yêu cầu đăng nhập cả trên máy chủ.
+
+Hai giao diện dùng chung một máy chủ điều khiển. Nếu đang chạy chế độ điện thoại, mở thêm trang web vận hành mà không khởi động máy chủ thứ hai. Nếu đang chạy riêng web, dừng trạm khi an toàn rồi chuyển sang chế độ điện thoại để mở kết nối Wi-Fi.
 
 ### Chuẩn bị trên macOS
 
@@ -25,7 +34,7 @@ Các lệnh ưu tiên `backend/.venv/bin/python`, sau đó tìm `python3` trong 
 
 | Việc cần làm | Lệnh trên macOS |
 | --- | --- |
-| Mở trạm trên máy tính | `sh chay_test_server.bat` |
+| Mở trạm trên máy tính | `sh chay_web.bat` |
 | Mở trạm cho điện thoại qua Wi-Fi | `sh chay_mobile.bat` |
 | Quản lý tài khoản | `sh quan_ly_mobile.bat` hoặc `sh chay_test_server.bat accounts` |
 | Chia sẻ [APK Release đã ký](mobile/README.md) và mở trang QR | `sh chia_se_apk.bat` |
@@ -49,5 +58,5 @@ Chương trình camera đi kèm dành cho Apple Silicon chạy macOS 26 trở l�
 - `firmware/` — Firmware ESP32-S3 và file `.ino` mẫu tham chiếu.
 - `backend/` — Server Python FastAPI, AI Pipeline (YOLO-OBB + zxing-cpp + PaddleOCR), UART ESP32 và SQLite/PostgreSQL.
 - `ai_training/` — Dataset, cấu hình và trọng số huấn luyện `YOLO11n-OBB`.
-- [web/](web/README.md) — Giao diện React + Vite. Chạy [chay_test_server.bat](chay_test_server.bat) để mở trạm qua FastAPI.
+- [web/](web/README.md) — Giao diện React + Vite. Chạy [chay_web.bat](chay_web.bat) để mở trạm qua FastAPI.
 - [mobile/](mobile/README.md) — Source Capacitor cho Android, iOS và giao diện trình duyệt để giám sát, xử lý hàng lỗi và vận hành theo phân quyền. Chạy [chay_mobile.bat](chay_mobile.bat), làm theo hướng dẫn chứng chỉ rồi mở [mã QR kết nối](https://127.0.0.1:8099/mobile/connect) trên máy tính.

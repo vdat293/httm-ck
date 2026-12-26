@@ -6,7 +6,7 @@ Thư mục này gồm dự án [Android](android), [iOS](ios/App) dùng Capacito
 
 Bản [Trạm phân loại Release](../output/TramPhanLoai-release.apk) dùng Android 8.0 trở lên và có mã ứng dụng riêng `vn.httm.phanloai.station`. Bản này chỉ tin CA của trạm đã đóng gói khi gọi HTTPS. Điện thoại không cần cài CA vào hệ thống. Bản debug, máy ảo, trình duyệt và iOS vẫn dùng cấu hình riêng ở các mục dưới.
 
-1. Cho máy tính và điện thoại vào cùng Wi-Fi riêng đáng tin cậy. Chạy [chay_mobile.bat](../chay_mobile.bat) một lần. Nếu trạm đang chạy thì giữ nguyên.
+1. Cho máy tính và điện thoại vào cùng Wi-Fi riêng đáng tin cậy. Chạy [chay_mobile.bat](../chay_mobile.bat) một lần. Nếu đang dùng chế độ này, giữ nguyên. Nếu chỉ đang chạy web cục bộ, dừng trạm khi an toàn rồi chuyển sang chế độ điện thoại.
 2. Chạy [chia_se_apk.bat](../chia_se_apk.bat) trên máy tính. Giữ cửa sổ lệnh mở. [Trang hai mã QR](../output/TramPhanLoai-QR.html) mở trên máy tính sau khi xác minh chứng chỉ và phiên bản dịch vụ trạm.
 3. Dùng camera điện thoại quét mã **Tải ứng dụng**. Chọn **Tải APK Android**. Đối chiếu SHA-256 của tệp đã tải với giá trị trên máy tính, mở APK và làm theo trình cài đặt Android. Nếu trình duyệt chặn tải HTTP hoặc bạn không thể đối chiếu tệp, chuyển trực tiếp APK từ máy trạm qua USB.
 4. Mở ứng dụng vừa cài, chọn **Quét mã QR của trạm** và quét mã **Kết nối trạm**. Đối chiếu IP rồi chọn **Kết nối** và đăng nhập. Chỉ nhập tài khoản trong ứng dụng hoặc trang HTTPS của trạm.
@@ -48,7 +48,7 @@ Chỉ với dự án mới chưa từng phát hành và chưa có khóa, dùng `
 
 ### Kết nối máy ảo Android với trạm trên cùng máy tính
 
-Chạy `chay_mobile.bat` và khởi động máy ảo. Trong PowerShell ở thư mục gốc, xem tên thiết bị rồi chuyển tiếp cổng của trạm bằng ADB. Thay `emulator-5554` và `8099` nếu máy của bạn dùng giá trị khác.
+Khởi động máy ảo. ADB reverse chuyển tiếp qua địa chỉ cục bộ nên cần bật đăng nhập cho mọi kết nối trước khi khởi chạy trạm. Trong PowerShell ở thư mục gốc, chạy `$env:HTTM_REQUIRE_LOGIN = '1'; .\chay_mobile.bat`. Trong cửa sổ PowerShell khác, xem tên thiết bị rồi chuyển tiếp cổng. Thay `emulator-5554` và `8099` nếu máy của bạn dùng giá trị khác.
 
 ```powershell
 adb devices
@@ -127,7 +127,7 @@ Trước khi phát hành, xác nhận mã định danh thuộc nhóm của bạn
 4. Trên máy tính mở [Vận hành](https://127.0.0.1:8099/) và chọn camera có hình để đọc tem. Mở [QR kết nối](https://127.0.0.1:8099/mobile/connect) ở thẻ khác. Chọn mã QR ứng với IPv4 của Wi-Fi, dùng điện thoại quét rồi đăng nhập. Mã QR chỉ chứa URL.
 5. Nếu dùng `TEST_SERVER_PORT`, thay 8099 bằng cổng trong cửa sổ lệnh. Nếu địa chỉ IP thay đổi, dừng trạm an toàn và chạy lại để tạo chứng chỉ máy chủ chứa IP mới. Quét lại QR và cập nhật lối tắt. CA mặc định được giữ nguyên.
 
-Chỉ chạy một server điều khiển tại một thời điểm. `chay_test_server.bat` chỉ nhận kết nối tại máy trạm. `chay_mobile.bat` cho phép kết nối qua mạng riêng. Cả hai đều yêu cầu đăng nhập qua HTTPS. Không mở cổng trạm ra Internet. Nếu điện thoại không truy cập được, kiểm tra mạng khách có cô lập thiết bị, IPv4 bằng `ipconfig` và quyền mạng riêng của Python trong Windows Firewall.
+Chỉ chạy một server điều khiển tại một thời điểm. `chay_web.bat` chỉ nhận kết nối tại máy trạm. `chay_mobile.bat` cho phép kết nối qua mạng riêng. Cả hai chế độ cho phép dashboard trên máy chủ vào thẳng với toàn quyền khi mở bằng `127.0.0.1` hoặc `localhost`. App, trang `/mobile/` và máy khác vẫn phải đăng nhập qua HTTPS. Không mở cổng trạm ra Internet. Nếu điện thoại không truy cập được, kiểm tra mạng khách có cô lập thiết bị, IPv4 bằng `ipconfig` và quyền mạng riêng của Python trong Windows Firewall.
 
 ## HTTPS và chứng chỉ
 
@@ -157,7 +157,7 @@ Mở `backend/storage/mobile-private/ban-giao.txt` bằng tài khoản Windows �
 | Thiết lập camera và UART, dạy điểm, chỉnh servo, xuất báo cáo, quản lý dữ liệu huấn luyện | Có | Không | Không |
 | Tạo, đặt lại mật khẩu, đổi vai trò và khóa tài khoản khác | Có | Không | Không |
 
-Sau khi đăng nhập, chọn **Vận hành tay gắp** để mở bảng điều khiển. Chỉ gửi lệnh khi quan sát trực tiếp được khu vực hoạt động. Mục **Vận hành thủ công** sử dụng các kiểm tra trạng thái thiết bị của máy trạm. Chọn tên tài khoản ở thanh trên để trở về màn hình giám sát hoặc đăng xuất.
+Trong app, chọn **Vận hành tay gắp** để mở bảng điều khiển di động. Trình duyệt tại `/mobile/` có liên kết mở web vận hành. Web máy tính tại `/` có đăng nhập và trang tài khoản riêng. Hai giao diện trình duyệt cùng địa chỉ máy chủ dùng chung phiên đăng nhập. App cài đặt trên điện thoại giữ phiên riêng. Chỉ gửi lệnh khi quan sát trực tiếp được khu vực hoạt động.
 
 Chủ quản mở **Tài khoản → Quản lý tài khoản** hoặc chạy [quan_ly_mobile.bat](../quan_ly_mobile.bat). Khi thay đổi quyền, đặt mật khẩu mới dài 12–128 ký tự. Khóa tài khoản sẽ xóa mật khẩu. Mọi thay đổi làm hết hiệu lực các phiên cũ của tài khoản đó. Phải giữ ít nhất một chủ quản. Mỗi người nên dùng tài khoản riêng để nhật ký ghi đúng người xử lý.
 

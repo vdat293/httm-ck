@@ -43,7 +43,7 @@ def signed(monitor, name="staff", role="manager"):
     return phone
 
 
-def test_requires_login_on_lan_and_loopback(monkeypatch, station_web, monitor):
+def test_requires_login_when_local_dashboard_disabled(monkeypatch, station_web, monitor):
     uart = server.SerialManager()
     uart.send = Mock()
     monkeypatch.setattr(server, "serial_mgr", uart)
@@ -69,6 +69,80 @@ def test_requires_login_on_lan_and_loopback(monkeypatch, station_web, monitor):
     assert client(app, "127.0.0.1").get("/console", follow_redirects=False).status_code == 303
     assert signed(monitor, "boss", "admin").get("/console").is_success
     uart.send.assert_not_called()
+
+
+def test_direct_dashboard_without_session(station_web, monitor):
+    _, accounts, history = monitor
+    app = mobile_view.mobile_app(server._station, server.mobile_snapshot, 8099,
+                                 accounts=accounts, history=history, local_dashboard=True)
+    origin = "https://127.0.0.1:8099"
+    local = TestClient(app, base_url=origin, client=("127.0.0.1", 5001))
+    for path in ("/", "/console", "/teach", "/train-tay", "/detach", "/detach-train"):
+        assert local.get(path, follow_redirects=False).status_code == 200
+    assert local.get("/web/me").json() == {"name": "Máy chủ", "role": "admin", "local": True}
+    assert local.get("/web/status").json()["user"]["local"]
+    assert not local.cookies
+    assert local.get("/web/accounts", headers={"Host": "localhost:8099"}).is_success
+    credentials = {"name": "staff", "role": "viewer", "password": "temporary test only"}
+    assert local.post("/web/accounts", json=credentials, headers={"X-Station": "web", "Origin": origin}).is_success
+    assert local.post("/api/line/start", headers={"Origin": "https://other"}).status_code == 403
+    with local.websocket_connect("wss://127.0.0.1:8099/ws/logs", headers={"Origin": origin}) as ws:
+        assert ws.receive_json()["type"] == "init"
+    assert local.get("/mobile/me").status_code == 401
+    assert local.get("/mobile/accounts").status_code == 401
+    for client_type in ("app", "mobile"):
+        headers = {"X-Station": client_type}
+        assert local.get("/api/line/status", headers=headers).status_code == 401
+        assert local.get("/web/me", headers=headers).status_code == 401
+    login = local.post("/mobile/login", headers={"X-Station": "app"}, json=credentials).json()
+    app_headers = {"X-Station": "app", "Authorization": "Bearer " + login["token"]}
+    assert local.get("/mobile/me", headers=app_headers).json()["role"] == "viewer"
+    assert local.get("/api/line/status", headers=app_headers).status_code == 403
+
+
+def test_local_dashboard_rejects_remote_and_proxy_requests(monitor):
+    _, accounts, history = monitor
+    app = mobile_view.mobile_app(server._station, server.mobile_snapshot, 8099,
+                                 accounts=accounts, history=history, local_dashboard=True)
+    for ip, host, headers in [
+        ("192.168.1.20", "192.168.1.10:8099", {}),
+        ("192.168.1.20", "127.0.0.1:8099", {"X-Forwarded-For": "127.0.0.1"}),
+        ("192.168.1.20", "localhost:8099", {}),
+        ("127.0.0.1", "localhost:8099", {"Forwarded": "for=192.168.1.20"}),
+        ("127.0.0.1", "localhost:5173", {}),
+        ("127.0.0.1", "station.example:8099", {}),
+    ]:
+        remote = TestClient(app, client=(ip, 5002), base_url="https://" + host, headers=headers)
+        assert remote.get("/", follow_redirects=False).headers["location"] == "/login"
+        assert remote.get("/web/accounts").status_code == 401
+        assert remote.get("/api/line/status").status_code == 401
+        with pytest.raises(WebSocketDisconnect):
+            with remote.websocket_connect("wss://" + host + "/ws/logs", headers={"Origin": "https://" + host}):
+                pytest.fail("Unexpected access to logs")
+
+
+def test_web_entry_and_permissions_are_independent_of_mobile_ui(station_web, monitor):
+    app, accounts, _ = monitor
+    web = TestClient(app, base_url="https://station", headers={"X-Station": "web", "Origin": "https://station"})
+    assert web.get("/").url.path == "/login"
+    login = web.get("/console")
+    assert login.url.path == "/login" and login.url.params["next"] == "/console"
+    assert 'id="root"' in login.text and "monitor.js" not in login.text
+    assert "monitor.js" in web.get("/mobile/").text
+    for asset in re.findall(r'(?:src|href)="(/assets/[^"]+)"', login.text):
+        assert web.get(asset).is_success
+    for name, role in [("reader", "viewer"), ("lead", "manager"), ("owner", "admin")]:
+        accounts.save(name, role, "temporary test only")
+        credentials = {"name": name, "password": "temporary test only"}
+        assert web.post("/web/login", headers={"Origin": "https://other"}, json=credentials).status_code == 403
+        assert web.post("/web/login", json=credentials).json()["role"] == role
+        assert web.get("/web/me").json()["name"] == name
+        assert web.get("/web/history").json()["items"] == []
+        assert web.get("/").url.path == ("/account" if role == "viewer" else "/")
+        assert web.get("/console").status_code == (200 if role == "admin" else 403)
+        assert web.get("/web/accounts").status_code == (200 if role == "admin" else 403)
+        assert web.post("/web/logout").is_success
+        assert web.get("/web/me").status_code == 401
 
 
 def test_mobile_qr_points_to_monitor(monkeypatch, monitor):

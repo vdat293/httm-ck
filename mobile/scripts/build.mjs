@@ -12,7 +12,7 @@ const html = (await read("public/index.html"))
   .replace('</main>', '</div></main>')
   .replace('<div id="report"', (await read("src/control.html")) + '<div id="report"')
   .replace('<h2>Đổi mật khẩu cá nhân</h2>', '<button id="alerts">Bật thông báo</button><p id="alertState" class="muted"></p><h2>Đổi mật khẩu cá nhân</h2>')
-  .replace('<a href="/" id="operate" hidden>Vận hành tay gắp →</a>', '<button id="operate" hidden>Vận hành tay gắp →</button>')
+  .replace('<a href="/" id="operate" hidden>Mở web vận hành trên máy tính →</a>', '<button id="operate" hidden>Vận hành tay gắp →</button>')
   .replace("Mở trang Vận hành trên máy tính để bắt đầu quét.", "Trạm đang chờ bật chế độ đọc mã.");
 await writeFile("dist/index.html", html);
 await writeFile("dist/monitor.css", await read("public/monitor.css") + "\n" + await read("src/app.css"));

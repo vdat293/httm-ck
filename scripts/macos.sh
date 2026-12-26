@@ -40,7 +40,8 @@ case "$launcher" in
         exec "$py" -X utf8 -m test_server.mobile_auth ;;
     chia_se_apk.bat)
         exec "$py" -X utf8 -m test_server.apk_share --open ;;
-    chay_test_server.bat|chay_mobile.bat)
+    chay_web.bat|chay_test_server.bat|chay_mobile.bat)
+        if [ "$launcher" = chay_web.bat ]; then export HTTM_MOBILE=0; fi
         if [ "$launcher" = chay_mobile.bat ]; then
             export HTTM_MOBILE=1
         elif [ "${1:-}" = accounts ]; then
@@ -48,7 +49,7 @@ case "$launcher" in
         fi
         export TEST_SERVER_PORT="${TEST_SERVER_PORT:-8099}"
         prepare_camera
-        echo "Đang chạy test_server tại https://localhost:$TEST_SERVER_PORT/"
+        echo "Web máy tính https://127.0.0.1:$TEST_SERVER_PORT/"
         exec "$py" -X utf8 test_server/server.py ;;
 esac
 
