@@ -112,7 +112,7 @@ def test_measure_teaches_conveyor_corners_and_accepts_shifted_belt_view():
     assert set(data["conveyor"]["corners_px"]) == {"top_left", "top_right", "bottom_right", "bottom_left"}
     assert set(data["conveyor"]["edges_px"]) == {"left", "top", "right", "bottom"}
     assert data["ir_grasp_profile"]["hold_deg"] == 96
-    assert data["ir_grasp_profile"]["bins_deg"]["ERR"] == [50, 150, 95, 135, 90]
+    assert data["ir_grasp_profile"]["bins_deg"]["ERR"] == [80, 150, 86, 124, 90]
     assert "IR" in message
 
 

@@ -577,6 +577,7 @@ class PickController:
             return
         if line.startswith("ERROR:"):
             if (isinstance(self.vision, BoxLine) and getattr(self.vision, "continuous", True)
+                    and not getattr(self.vision, "measured", False)
                     and line not in {"ERROR:BELT_STALL", "ERROR:SORT_LINK_LOST", "ERROR:UNKNOWN_CMD:SORT:IR"}):
                 if self.report:
                     self.report(f"ESP32 báo {line} · không tự dừng Auto, tự khởi động lại chu trình IR.")
@@ -772,8 +773,13 @@ class PickController:
         try:
             # Let the conveyor coast to rest and require two independent post-stop frames.
             settle = time.time() + (.14 if self.use_ir else SETTLE_SECONDS)
+            # Keep observing a held parcel without starting the belt or guessing an arm pose.
+            watch_position = isinstance(vision, BoxLine) and vision.measured and vision.continuous
+            # The QR budget belongs to the IR hold. A missed frame resets pose stability only.
+            qr_started = time.monotonic()
             deadline = time.monotonic() + (9 if isinstance(vision, BoxLine) else LOCATE_TIMEOUT_SECONDS)
-            ir_fallback_at = time.monotonic() + 3.5 if (isinstance(vision, BoxLine) and getattr(vision, "continuous", True)) else None
+            ir_fallback_at = time.monotonic() + 3.5 if (isinstance(vision, BoxLine)
+                and not getattr(vision, "measured", False) and getattr(vision, "continuous", True)) else None
             previous = None
             candidate = None
             stable_since = None
@@ -796,7 +802,9 @@ class PickController:
                     np.asarray(curr_f["raw"], float).mean(axis=0).tolist()
                     if curr_f.get("raw") is not None else avg_center
                 )
-            while time.monotonic() < deadline:
+            while watch_position or time.monotonic() < deadline:
+                if watch_position and (self.vision is not vision or self.state != "locating"):
+                    return
                 await asyncio.sleep(.025 if self.use_ir else .08)
                 if self.camera_uid() != vision.setup.camera_uid:
                     self.stop("Camera gắp đã thay đổi.")
@@ -895,16 +903,22 @@ class PickController:
                     stable_frames += 1
                     if stable_since is None:
                         stable_since = time.monotonic()
-                if isinstance(vision, BoxLine) and stable and stable_frames >= 2:
+                if isinstance(vision, BoxLine) and stable:
                     gate_center = [(x + y) / 2 for x, y in zip(previous["center_px"], found["center_px"])]
                     gate_raw = _grasp_raw_center(previous, found, gate_center)
                     try:
-                        vision.predict(
+                        gate_plan = vision.predict(
                             gate_center, aligned=found.get("aligned", True),
                             belt=found.get("belt"), raw_center=gate_raw, found=found,
                             strict=not getattr(vision, "continuous", True),
                         )
                     except DifficultAngleError as exc:
+                        if watch_position:
+                            self.message = "Auto đang đo lại vị trí hộp. Băng và tay đang đứng yên. Bấm Dừng trước khi chỉnh hộp."
+                            previous = candidate = stable_since = None
+                            stable_frames = misses = 0
+                            await asyncio.sleep(.25)
+                            continue
                         callback = getattr(vision, "on_difficult_angle", None)
                         self.stop(str(exc))
                         if callback:
@@ -961,31 +975,13 @@ class PickController:
                         isinstance(vision, BoxLine)
                         and (vision.lift_qr == "fallback" or (vision.lift_qr == "off" and box_err_target is not None))
                         and stable and stable_frames >= 2 and stable_since is not None
-                        and time.monotonic() - stable_since >= eff_delay
+                        and time.monotonic() - (qr_started if vision.measured else stable_since) >= eff_delay
                     )
                     if can_route_unreadable:
                         if not self.connected() or self.camera_uid() != vision.setup.camera_uid:
                             self.stop("Mất kết nối hoặc camera đã đổi.")
                             return
-                        center = [(x + y) / 2 for x, y in zip(previous["center_px"], found["center_px"])]
-                        raw_center = _grasp_raw_center(previous, found, center)
-                        try:
-                            plan = vision.predict(
-                                center, aligned=found.get("aligned", True),
-                                belt=found.get("belt"), raw_center=raw_center, found=found,
-                                strict=not getattr(vision, "continuous", True),
-                            )
-                        except DifficultAngleError as exc:
-                            callback = getattr(vision, "on_difficult_angle", None)
-                            self.stop(str(exc))
-                            if callback:
-                                callback(vision, exc, found)
-                            return
-                        except ValueError as exc:
-                            vision.diagnose("position", found)
-                            previous = found
-                            problem = self.message = str(exc)
-                            continue
+                        center, plan = gate_center, gate_plan
                         if vision.lift_qr == "fallback":
                             if self.report:
                                 suffix = (
@@ -998,7 +994,7 @@ class PickController:
                             try:
                                 await self._execute_box(vision, found, image, plan, center, None, belt_reading=None)
                             except ValueError as exc:
-                                if getattr(vision, "continuous", True) and self.vision is vision and self.connected():
+                                if getattr(vision, "continuous", True) and not getattr(vision, "measured", False) and self.vision is vision and self.connected():
                                     if self.report:
                                         self.report(f"{exc} · Auto tự tiếp tục chờ kiện tiếp theo.")
                                     self._resume_ir_cycle(f"{exc} · Đang chạy tiếp Auto…")
@@ -1014,7 +1010,7 @@ class PickController:
                         try:
                             await self._execute_box(vision, found, image, plan, center, "ERR", belt_reading=None)
                         except ValueError as exc:
-                            if getattr(vision, "continuous", True) and self.vision is vision and self.connected():
+                            if getattr(vision, "continuous", True) and not getattr(vision, "measured", False) and self.vision is vision and self.connected():
                                 if self.report:
                                     self.report(f"{exc} · Auto tự tiếp tục chờ kiện tiếp theo.")
                                 self._resume_ir_cycle(f"{exc} · Đang chạy tiếp Auto…")
@@ -1022,9 +1018,13 @@ class PickController:
                                 self.stop(str(exc))
                         return
                     problem = self.message = QR_RETRY_MESSAGE
+                    if isinstance(vision, BoxLine) and vision.measured and vision.lift_qr == "fallback":
+                        remaining = max(0., eff_delay - (time.monotonic() - qr_started))
+                        self.message = (f"Đang đọc QR trên băng · còn {remaining:.1f} giây trước khi nâng."
+                                        if remaining else "Chờ hộp ổn định để nâng một lần và đọc lại QR.")
                     previous = found
                     continue
-                if candidate is None:
+                if candidate is None or (isinstance(vision, BoxLine) and not stable):
                     candidate = reading
                     previous = found
                     self.message = "Đang xác nhận mã 1/2 trên kiện đã dừng."
@@ -1042,25 +1042,7 @@ class PickController:
                     if isinstance(vision, TaughtLine):
                         found = vision.combine(previous, found)
                     if isinstance(vision, BoxLine):
-                        center = [(x+y)/2 for x,y in zip(previous["center_px"],found["center_px"])]
-                        raw_center = _grasp_raw_center(previous, found, center)
-                        try:
-                            plan = vision.predict(
-                                center, aligned=found.get("aligned", True),
-                                belt=found.get("belt"), raw_center=raw_center, found=found,
-                                strict=not getattr(vision, "continuous", True),
-                            )
-                        except DifficultAngleError as exc:
-                            callback = getattr(vision, "on_difficult_angle", None)
-                            self.stop(str(exc))
-                            if callback:
-                                callback(vision, exc, found)
-                            return
-                        except ValueError as exc:
-                            vision.diagnose("position", found)
-                            previous = found
-                            problem = self.message = str(exc)
-                            continue
+                        center, plan = gate_center, gate_plan
                         vision.diagnose("cycle", found)
                         try:
                             await self._execute_box(
@@ -1068,7 +1050,7 @@ class PickController:
                                 belt_reading=reading,
                             )
                         except ValueError as exc:
-                            if getattr(vision, "continuous", True) and self.vision is vision and self.connected():
+                            if getattr(vision, "continuous", True) and not getattr(vision, "measured", False) and self.vision is vision and self.connected():
                                 if self.report:
                                     self.report(f"{exc} · Auto tự tiếp tục chờ kiện tiếp theo.")
                                 self._resume_ir_cycle(f"{exc} · Đang chạy tiếp Auto…")
@@ -1116,7 +1098,7 @@ class PickController:
                 else:
                     self.stop("Không gửi được chuỗi gắp đến ESP32.")
                 return
-            if isinstance(vision, BoxLine) and getattr(vision, "continuous", True) and self.vision is vision and self.connected():
+            if isinstance(vision, BoxLine) and not getattr(vision, "measured", False) and getattr(vision, "continuous", True) and self.vision is vision and self.connected():
                 if self.report:
                     self.report(f"{problem} · Không tự dừng, tiếp tục chạy Auto chờ kiện.")
                 self._resume_ir_cycle("Đang tiếp tục chạy Auto chờ kiện tiếp theo…")
@@ -1124,7 +1106,7 @@ class PickController:
             self.stop("Chưa xác nhận được mã trên hai ảnh. Đã dừng Auto." if problem == QR_RETRY_MESSAGE else problem)
         except Exception:
             logger.exception("Automatic picking failed")
-            if isinstance(vision, BoxLine) and getattr(vision, "continuous", True) and self.vision is vision and self.connected():
+            if isinstance(vision, BoxLine) and not getattr(vision, "measured", False) and getattr(vision, "continuous", True) and self.vision is vision and self.connected():
                 if self.report:
                     self.report("Lỗi xử lý tạm thời · không tự dừng Auto, tiếp tục chạy chờ kiện.")
                 self._resume_ir_cycle("Đang tiếp tục chạy Auto chờ kiện tiếp theo…")

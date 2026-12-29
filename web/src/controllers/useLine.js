@@ -5,14 +5,15 @@ export function useLine(admin) {
   const [data, setData] = useState();
   const [camera, setCamera] = useState(0);
   const [selection, setMode] = useState("box");
-  const [lift, setLift] = useState("fallback");
+  const [continuous, setContinuous] = useState(true);
+  const [lift, setLift] = useState("off");
   const [scanError, setScanError] = useState("");
   const [config, setConfig] = useState(null);
   const [revision, setRevision] = useState(0);
   const slot = data?.mode ? data.slot : camera;
   const mode = data?.mode || (admin && slot === 0 ? selection : "pick");
   const liftQr = data?.lift_qr || lift;
-  const query = "slot=" + slot + "&mode=" + mode + (mode === "box" ? "&lift_qr=" + liftQr : "");
+  const query = "slot=" + slot + "&mode=" + mode + (mode === "box" ? "&lift_qr=" + liftQr + "&continuous=" + continuous : "");
   const cam = data?.cameras[slot];
   const check = !!(data?.online && !data.mode && cam?.active);
 
@@ -62,7 +63,7 @@ export function useLine(admin) {
   }, [query, cam?.uid, check, revision]);
 
   return {
-    data, slot, cam, scanError, setCamera, mode, setMode, liftQr, setLift, query,
+    data, slot, cam, scanError, setCamera, mode, setMode, liftQr, setLift, continuous, setContinuous, query,
     config: check && config?.query === query && config.uid === cam.uid ? config.result : null,
     refresh: () => setRevision(n => n + 1),
   };

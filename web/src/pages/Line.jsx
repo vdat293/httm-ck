@@ -237,7 +237,7 @@ async function downloadProfile(slot) {
 }
 
 export default function Line({ admin }) {
-  const { data, cam, config, scanError, slot, setCamera, refresh, mode, setMode, liftQr, setLift, query } = useLine(admin);
+  const { data, cam, config, scanError, slot, setCamera, refresh, mode, setMode, liftQr, setLift, continuous, setContinuous, query } = useLine(admin);
   const [advisor, setAdvisor] = useState(false);
   const [anchors, setAnchors] = useState(null);
   const localAdmin = admin && ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
@@ -335,15 +335,22 @@ export default function Line({ admin }) {
         <label>Chế độ gắp
           <select id="pickMode" value={mode} disabled={!!pending || active || !admin || slot !== 0}
             onChange={event => { setMode(event.target.value); setError(""); }}>
-            <option value="box">Hộp IR · Auto liên tục</option>
+            <option value="box">Hộp IR</option>
             <option value="pick">Theo cấu hình đã dạy</option>
+          </select>
+        </label>
+        <label hidden={mode !== "box"}>Số lượt
+          <select value={String(active ? data.continuous : continuous)} disabled={!!pending || active || !admin}
+            onChange={event => setContinuous(event.target.value === "true")}>
+            <option value="false">Một lượt</option>
+            <option value="true">Liên tục</option>
           </select>
         </label>
         <label hidden={mode !== "box"}>Xử lý QR
           <select id="boxLiftQr" value={liftQr} disabled={!!pending || active || !admin}
             onChange={event => { setLift(event.target.value); setError(""); }}>
+            <option value="off">Không đọc được QR, đưa thẳng vào ERR</option>
             <option value="fallback">Nâng đọc lại, nếu lỗi đưa vào ERR</option>
-            <option value="off">Đưa thẳng vào ERR khi lỗi</option>
             <option value="verify">Đối chiếu QR sau khi nâng</option>
           </select>
         </label>
@@ -376,7 +383,7 @@ export default function Line({ admin }) {
       <p id="reviewFeedback" role="status" hidden={!feedback}>{feedback}</p>
       <Review key={review?.attempt_id} review={review} busy={!!pending} onRate={rate} admin={admin} />
       <div id="notice" hidden={!error && (active || !reason || data === undefined)}>
-        <span id="reason">{error || reason}</span>
+        <span id="reason">{error || (data?.fault && data.fault !== reason ? data.fault + " " + reason : reason)}</span>
         {admin && <a href={target} id="setupLink" hidden={!data || !!error}>{link} →</a>}
       </div>
       <div className="layout">

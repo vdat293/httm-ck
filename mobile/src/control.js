@@ -5,7 +5,7 @@ export function setupControl(client, openConsole) {
   const slot = () => Number($("lens").value);
   const query = () => {
     const box = !$("pickOptions").hidden && slot() === 0 && $("pickMode").value === "box";
-    return "slot=" + slot() + (box ? "&mode=box&lift_qr=fallback" : "&mode=pick");
+    return "slot=" + slot() + (box ? "&mode=box&lift_qr=off" : "&mode=pick");
   };
   const active = id => id === epoch && !$("operations").hidden && !document.hidden;
   const manual = { homeArm: "arm/home", openGrip: "line/grip/open", closeGrip: "line/grip/close", stopBelt: "belt/stop" };

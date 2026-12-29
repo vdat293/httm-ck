@@ -98,10 +98,10 @@ export function createPoseEditor(run, onPose) {
     } catch { return []; }
   }
   const dropPoses = [
-    {name: "Thả · Bắc", pose: [5, 21, 0, 150, 90, 90]},
-    {name: "Thả · Trung", pose: [25, 62, 20, 135, 90, 90]},
-    {name: "Thả · Nam", pose: [40, 90, 45, 135, 90, 99]},
-    {name: "Thả · ERR", pose: [50, 150, 95, 135, 90, 55]},
+    {name: "Thả · Bắc", pose: [31, 25, 0, 124, 90, 96]},
+    {name: "Thả · Trung", pose: [56, 55, 16, 124, 90, 96]},
+    {name: "Thả · Nam", pose: [71, 98, 45, 124, 90, 96]},
+    {name: "Thả · ERR", pose: [80, 150, 86, 124, 90, 96]},
   ];
   function presets(items) {
     sources = items.filter(item => valid(item.pose));

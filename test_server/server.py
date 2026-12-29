@@ -767,7 +767,7 @@ def startup_cameras(cameras: list[dict[str, Any]], points: list[dict]) -> list[d
         # Reserve slot 1 for the side view. Never substitute a built-in camera.
         cameras = [c for c in cameras if c.get("connected", True) and c.get("is_usb")
                    and not c.get("is_continuity")]
-    limit = 1 if WAIT_FOR_IPHONE else 2
+    limit = 1 if WAIT_FOR_IPHONE or os.environ.get("HTTM_SIDE_CAMERA") == "off" else 2
     return sorted(cameras, key=lambda c: (c["uid"] != taught, not same_camera_model(c["uid"], taught)))[:limit]
 
 
@@ -955,7 +955,7 @@ for page in PAGES:
                       methods=["GET"], name=page, include_in_schema=False)
 
 
-def box_config(slot, *, lift_qr="fallback", allow_err_bin=None, continuous=True):
+def box_config(slot, *, lift_qr="off", allow_err_bin=None, continuous=True):
     if slot != 0:
         raise HTTPException(409, "Hộp IR sử dụng camera trên.")
     uid, _, image = pick_snapshot(slot)
@@ -1033,7 +1033,8 @@ async def execute_box(controller, vision, found, before, plan, zone, *, belt_rea
             raise ValueError("QR khác khay dự kiến. Chưa hạ tay.")
         if zone not in BINS:
             raise ValueError("Sai khay hoặc tay chưa ở HOME.")
-    continuous_flex = bool(getattr(vision, "continuous", False) and not found.get("aligned", True))
+    measured = getattr(vision, "measured", False)
+    continuous_flex = bool(not measured and getattr(vision, "continuous", False) and not found.get("aligned", True))
     stop_id = serial_mgr.arm_stop_id
     if await serial_mgr.read_pose() != BOX_HOME:
         if continuous_flex:
@@ -1220,7 +1221,7 @@ async def execute_box(controller, vision, found, before, plan, zone, *, belt_rea
 
     grip, lift = plan["pose"], plan["above_pose"]
     hold_angle = int(grip[5])
-    qr_pose = QR_READ_POSE + [hold_angle]
+    qr_pose = lift if measured else QR_READ_POSE + [hold_angle]
     yaw = grip[0]
     waypoint_base = list(plan["waypoint_pose"][:5]) if plan.get("waypoint_pose") else [yaw, 45, 60, 103, 90]
     mid_base = list(plan["mid_pose"][:5]) if plan.get("mid_pose") else None
@@ -1240,7 +1241,14 @@ async def execute_box(controller, vision, found, before, plan, zone, *, belt_rea
         controller.message = f"QR {zone} · đang tiếp cận hộp với kẹp mở."
     else:
         controller.message = "Chưa rõ QR trên băng · đang tiếp cận hộp với kẹp mở để đưa lên đọc QR."
-    for pose in (waypoint, mid_approach, approach, grip[:5]+[55]):
+    approach_path = (waypoint, mid_approach, approach, grip[:5]+[55])
+    return_path = (waypoint, BOX_HOME)
+    if measured:
+        # Open at clearance, turn the base at lift height and only then lower.
+        entry = ([77,45,60,103,90,90], [77,45,60,103,90,55], [77,28,36,122,90,55], waypoint)
+        approach_path = (*entry, approach, mid_approach, grip[:5]+[55])
+        return_path = (*reversed(entry), BOX_HOME)
+    for pose in approach_path:
         if not continuous_flex:
             await occupied()
         await move(pose)
@@ -1263,7 +1271,21 @@ async def execute_box(controller, vision, found, before, plan, zone, *, belt_rea
             await move(grip[:5]+[angle])
         if hold_angle > 90:
             await asyncio.sleep(0.45)
+    if measured:
+        await move(plan["mid_pose"])
+        mid_base = None
     await move(lift)
+    if measured:
+        lifted_at = time.time()
+        serial_mgr.send("SENSOR:STATUS", log=False)
+        for _ in range(20):
+            await asyncio.sleep(.05)
+            guard()
+            sensor = serial_mgr.sensor_input
+            if sensor.get("at", 0) >= lifted_at and sensor.get("active") is False:
+                break
+        else:
+            raise ValueError("Chưa thấy IR trống sau khi nâng. Đã dừng trước khi xoay.")
 
     if zone == "ERR":
         target = err_target
@@ -1274,7 +1296,8 @@ async def execute_box(controller, vision, found, before, plan, zone, *, belt_rea
         if mid_base is not None:
             await move(mid_base + [hold_angle])
         controller.message = "Đang đưa hộp lên vị trí đọc đối chiếu QR trước camera."
-        await move(qr_pose)
+        if qr_pose != lift:
+            await move(qr_pose)
         lifted_reading = await read_lifted_qr(belt_reading, zone)
         if lifted_reading is not None:
             vision.last_lift_qr = dict(mode="verify", status="matched", zone=lifted_reading[0])
@@ -1286,7 +1309,8 @@ async def execute_box(controller, vision, found, before, plan, zone, *, belt_rea
         if mid_base is not None:
             await move(mid_base + [hold_angle])
         controller.message = "Đang đưa hộp lên vị trí đọc QR trước camera."
-        await move(qr_pose)
+        if qr_pose != lift:
+            await move(qr_pose)
         lifted_reading = await read_lifted_qr(belt_reading, None)
         if lifted_reading is not None:
             zone = lifted_reading[0]
@@ -1341,7 +1365,7 @@ async def execute_box(controller, vision, found, before, plan, zone, *, belt_rea
     controller.message = f"Đang mở kẹp tại khay {zone}."
     await move(target+[55])
     controller.message = "Đang trở về HOME."
-    for pose in (turned+[55], waypoint, BOX_HOME):
+    for pose in (turned+[55], *return_path):
         await move(pose)
     return zone
 
@@ -1629,7 +1653,7 @@ def line_readiness(slot: int = 0, mode: Literal["pick", "box"] = "pick",
         require_ir()
         if mode != "box" and ((lift_qr is not None and lift_qr != "off") or allow_err_bin is True):
             raise HTTPException(409, "Tùy chọn đọc QR khi nâng chỉ dùng cho chế độ Hộp IR.")
-        eff_lift = lift_qr if lift_qr is not None else "fallback"
+        eff_lift = lift_qr if lift_qr is not None else "off"
         vision = (
             box_config(slot, lift_qr=eff_lift, allow_err_bin=allow_err_bin, continuous=continuous)
             if mode == "box" else line_pick_config(slot)
@@ -1717,7 +1741,7 @@ async def line_start(slot: int = 0, mode: Literal["pick", "train", "ir_trial", "
         raise HTTPException(409, "Tùy chọn đọc QR khi nâng chỉ dùng cho chế độ Hộp IR.")
     if allow_err_bin is True and expected_zone is not None:
         raise HTTPException(409, "Không thể bật khay ERR khi đã cố định khay dự kiến.")
-    eff_lift = lift_qr if lift_qr is not None else "fallback"
+    eff_lift = lift_qr if lift_qr is not None else "off"
     eff_allow_err = False if expected_zone is not None else allow_err_bin
     async with arm_session() as stop_id:
         vision = await asyncio.to_thread(

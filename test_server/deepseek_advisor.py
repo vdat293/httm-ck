@@ -163,7 +163,7 @@ async def consult(data, key):
         "Khi issue là difficult_angle: kiểm tra trường auto_continuing. Nếu auto_continuing là true, hệ thống VẪN ĐANG CHẠY AUTO bằng nội suy mở rộng tại máy "
         "và chỉ nhờ bạn ghi chú ngắn điểm (fx, fy) nên dạy bổ sung sau (KHÔNG nói 'đã dừng' hay 'trước khi bật Auto'). "
         "Nếu auto_continuing là false, hệ thống đã dừng an toàn trước khi hạ tay. Hãy giải thích ngắn dựa trên (fx, fy), reasons và nearest_samples (chọn check_teaching). "
-        "Khi issue là qr: chọn contrast hoặc red_channel (nếu vẫn không đọc được, hệ thống nâng đọc ở [76,34,28,150,90] rồi chuyển khay ERR [50,150,95,135,90]). "
+        "Khi issue là qr: chọn contrast hoặc red_channel (nếu vẫn không đọc được, hệ thống nâng đọc theo mẫu đã dạy rồi chuyển khay ERR [80,150,86,124,90]). "
         "Khi belt_visible là false: xem anchors và chọn restore_view, clear_view hoặc check_camera. "
         "Chỉ chẩn đoán — tuyệt đối không tự sinh góc servo hay ra lệnh chạy tay máy. "
         "Ưu tiên action trong local_action. Trả JSON gồm action và reason (tối đa 240 ký tự). Chọn action trong " + ", ".join(ACTIONS) +

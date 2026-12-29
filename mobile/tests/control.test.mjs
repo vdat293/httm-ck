@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { setupControl } from "../src/control.js";
 
-for (const [role, query] of [["admin", "slot=0&mode=box&lift_qr=fallback"], ["manager", "slot=0&mode=pick"]]) {
+for (const [role, query] of [["admin", "slot=0&mode=box&lift_qr=off"], ["manager", "slot=0&mode=pick"]]) {
   test(role + " starts the same configuration checked by readiness", async t => {
     const elements = {};
     const el = id => elements[id] ??= { removeAttribute() {} };

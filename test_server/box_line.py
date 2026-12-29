@@ -7,13 +7,13 @@ from types import SimpleNamespace
 import cv2
 import numpy as np
 
-from test_server.belt_detection import ParcelOBBLocator
+from test_server.belt_detection import ParcelOBBLocator, _contour_obb
 from test_server.pick_samples import SampleMap
 from test_server.teach import MAX_OFFSET
 from test_server.view_alignment import check_view, project, rectify, probes
 
 # S0–S4 of the operator's saved bin poses (matching arm.js presets). Keep the measured grip until arrival.
-BINS = {"BAC": [5,21,0,150,90], "TRUNG": [25,62,20,135,90], "NAM": [40,90,45,135,90]}
+BINS = {"BAC": [31,25,0,124,90], "TRUNG": [56,55,16,124,90], "NAM": [71,98,45,124,90]}
 HOME = [77,77,100,78,90,90]
 # Live-calibrated QR presentation pose (S0–S4): centered in overhead frame with high S3=150° to reduce glare.
 QR_READ_POSE = [76, 34, 28, 150, 90]
@@ -24,8 +24,8 @@ LIFT_QR_SETTLE_SECONDS = 0.35
 LIFT_QR_TIMEOUT_SECONDS = 2.4
 LIFT_MAX_CENTER_SHIFT_PX = 25.0
 LIFT_MAX_CAMERA_SHIFT_PX = 2.0
-# Operator's saved ERR bin drop pose (S0–S4 from arm.js "Thả · ERR": [50, 150, 95, 135, 90, 55]).
-VALIDATED_ERR_BIN = [50, 150, 95, 135, 90]
+# Operator's saved ERR bin drop pose (S0–S4 from arm.js "Thả · ERR": [80, 150, 86, 124, 90, 96]).
+VALIDATED_ERR_BIN = [80, 150, 86, 124, 90]
 # Live-verified grasp & stepwise lift constants (validated with gpt-6-astra + live hardware tests).
 IR_GRASP_YAW_RANGE = (68, 84)
 IR_DEFAULT_YAW = 76
@@ -175,7 +175,7 @@ def validate_err_bin(pose):
 class BoxLine:
     description = "Hộp IR · 70% · Auto liên tục · không đọc được QR tự chuyển khay ERR."
 
-    def __init__(self, uid, ref, points, execute, *, lift_qr="fallback", allow_err_bin=None,
+    def __init__(self, uid, ref, points, execute, *, lift_qr="off", allow_err_bin=None,
                  err_bin=VALIDATED_ERR_BIN, continuous=True,
                  lift_qr_delay=LIFT_QR_DELAY_SECONDS,
                  lift_qr_settle=LIFT_QR_SETTLE_SECONDS, lift_qr_timeout=LIFT_QR_TIMEOUT_SECONDS):
@@ -209,7 +209,11 @@ class BoxLine:
             return (isinstance(angles, (list, tuple)) and len(angles) == 6
                     and all(type(a) is int and 0 <= a <= 180 for a in angles))
 
-        for p in points:
+        measured = [p for p in points if (p.get("trial") or {}).get("profile") == "usb_20261229"]
+        self.measured = bool(measured)
+        if measured and any(p["camera_uid"] != uid for p in measured):
+            raise ValueError("Bộ góc mới chỉ dùng với webcam USB đã dạy.")
+        for p in measured or points:
             t = p.get("trial") or {}
             if t.get("source") != "manual_box" or t.get("lift_observed") is not True:
                 continue
@@ -407,7 +411,8 @@ class BoxLine:
 
         reasons = []
         if isinstance(found, dict):
-            if found.get("confidence") is not None and float(found["confidence"]) < DIFFICULT_MIN_CONFIDENCE:
+            if (found.get("confidence") is not None and float(found["confidence"]) < DIFFICULT_MIN_CONFIDENCE
+                    and not (self.measured and found.get("outline_confirmed") and float(found["confidence"]) >= .55)):
                 reasons.append("low_confidence")
             if found.get("raw") is not None:
                 quad = np.asarray(found["raw"], dtype=float)
@@ -536,6 +541,8 @@ class BoxLine:
         xy = np.asarray(center, float)
         if xy.shape != (2,) or not np.isfinite(xy).all():
             raise ValueError("Tâm hộp không hợp lệ.")
+        if self.measured:
+            aligned, strict = False, True
         if not aligned:
             raw_xy = np.asarray(raw_center, float) if raw_center is not None else xy
             return self._predict_belt_2d(raw_xy, belt, found=found, strict=strict)
@@ -648,9 +655,41 @@ class BoxLine:
             return None
         return min(candidates, key=lambda item: item[0])[1]
 
+    @staticmethod
+    def _usb_outline(image, belt, center):
+        """Cross-check the near-square parcel against the green deck, independently of QR."""
+        edges = belt["edges_px"]
+        hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+        mask = cv2.bitwise_not(cv2.inRange(hsv, (40, 32, 55), (105, 255, 255)))
+        top, bottom = edges["top"] + 6, edges["bottom"] - 20
+        left, right = edges["left"] + 75, edges["right"] - 75
+        mask[:top] = mask[bottom:] = 0
+        mask[:, :left] = mask[:, right:] = 0
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((13, 13), np.uint8))
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        candidates = []
+        for contour in contours:
+            area = cv2.contourArea(contour)
+            if not 17000 <= area <= 38000:
+                continue
+            x, y, w, h = cv2.boundingRect(contour)
+            if x <= left or y <= top or x+w >= right or y+h >= bottom:
+                continue
+            xy, (a, b), _ = cv2.minAreaRect(contour)
+            if (min(a, b) < 145 or max(a, b) > 210 or area < .76*a*b
+                    or area < .88*cv2.contourArea(cv2.convexHull(contour))):
+                continue
+            candidates.append((xy, contour))
+        if len(candidates) != 1 or np.linalg.norm(np.subtract(candidates[0][0], center)) > 12:
+            return None
+        # Keep the same YOLO center that the operator used when teaching the arm.
+        corners, angle = _contour_obb(candidates[0][1])
+        return np.asarray(corners), angle
+
     def locate(self, image):
         belt = self._stabilize_belt(detect_belt_geometry(image))
-        view = check_view(self.ref, self.setup.camera_uid, image)
+        view = {"state": "raw"} if self.measured else check_view(self.ref, self.setup.camera_uid, image)
         if view["state"] == "ok":
             aligned = rectify(image, view)
             obj = ParcelOBBLocator.default().locate(aligned, allow_multiple=False, reject_glare=True)
@@ -704,11 +743,20 @@ class BoxLine:
         scan = ParcelOBBLocator.default().locate(image, conf=0.25, allow_multiple=True, reject_glare=True)
         raw_objs = scan.get("objects") or ([scan] if scan.get("status") == "located" else [])
         matches = [m for m in (valid_on_belt(c) for c in raw_objs) if m is not None]
+        if self.measured and len(matches) > 1:
+            return dict(status="multiple", aligned=False, belt=belt)
         if matches:
             ir_x = edges["left"] + 0.44 * max(1.0, edges["right"] - edges["left"])
             cand, quad, grasp_xy, clipped_top = min(
                 matches, key=lambda m: abs(m[2][0] - ir_x) - 35.0 * float(m[0].get("confidence", 0)),
             )
+            # Square boxes can yield a diagonal OBB even when the visible edges are straight.
+            angle = cand.get("angle_deg")
+            outline = None
+            if self.measured and not clipped_top and cand["confidence"] >= .55:
+                outline = self._usb_outline(image, belt, grasp_xy)
+                if outline is not None:
+                    quad, angle = outline
             # Refine top-clipped horizontal/bottom center with fast OpenCV belt footprint when available.
             if clipped_top:
                 cv_ref = self._locate_belt_opencv(image, belt)
@@ -720,7 +768,7 @@ class BoxLine:
             return dict(
                 status="located", center_px=grasp_xy, grasp_center_px=grasp_xy,
                 raw=quad.tolist(), confidence=cand.get("confidence"),
-                angle_deg=cand.get("angle_deg"), clipped_top=clipped_top,
+                angle_deg=angle, clipped_top=clipped_top, outline_confirmed=outline is not None,
                 detector="yolo_obb", parcel=np.rint(quad).astype(np.int32),
                 aligned=False, belt=belt,
             )
@@ -769,7 +817,10 @@ class BoxLine:
                     or abs((ly+ry)/2-y)>34 or lx+18 >= quad[:,0].min() or rx-18 <= quad[:,0].max()):
                 raise ValueError("Hai má kẹp chưa bao trọn hộp.")
             return np.array(pins)
-        # Belt-visible flexible camera mode: hardware IR guarantees stop accuracy; confirm belt & box stability.
+        # The pre-approach frame is only a motion reference. Compare pins and box
+        # in the same exposure, since the earlier OBB may have different corners.
+        if self.measured and (before is None or "raw" not in found):
+            raise ValueError("Thiếu ảnh đối chiếu trước khi hạ kẹp.")
         belt = detect_belt_geometry(now)
         if not belt["visible"]:
             raise ValueError("Mất hình băng chuyền khi hạ kẹp.")
@@ -788,6 +839,40 @@ class BoxLine:
                     exp_y = (y - 34) - max(0, y - 50)
                     if score < 0.65 or np.linalg.norm(np.subtract(pos, [exp_x, exp_y])) > 18:
                         raise ValueError("Hộp bị dịch mạnh khi hạ kẹp.")
+            if self.measured:
+                current = self.locate(now)
+                if (current.get("status") != "located" or current.get("clipped_top")
+                        or current.get("detector") != "yolo_obb"
+                        or current.get("confidence", 0) < DIFFICULT_MIN_CONFIDENCE):
+                    raise ValueError("Chưa thấy rõ một hộp giữa hai má kẹp.")
+                quad = np.asarray(current["raw"], dtype=float)
+                old_center = found.get("grasp_center_px", found.get("center_px", [x, y]))
+                shift = np.linalg.norm(np.subtract(current["center_px"], old_center))
+                if not np.isfinite(shift) or shift > 18:
+                    raise ValueError(f"Tâm hộp dịch {shift:.1f} px khi hạ kẹp, giới hạn 18 px.")
+                x, y = np.rint(quad.mean(axis=0)).astype(int)
+                pins = []
+                gray = cv2.cvtColor(now, cv2.COLOR_BGR2GRAY)
+                for template, left in zip(self.pins, (x-200, x+60)):
+                    top = max(0, y-120)
+                    area = gray[top:y+100, max(0, left):left+140]
+                    if any(a < b for a, b in zip(area.shape, template.shape)):
+                        raise ValueError("Kẹp ngoài vùng quan sát.")
+                    _, score, _, (u,v) = cv2.minMaxLoc(cv2.matchTemplate(area, template, cv2.TM_CCOEFF_NORMED))
+                    if score < .80:
+                        raise ValueError("Chưa nhìn rõ cả hai chốt kẹp.")
+                    pins.append([max(0, left)+u+18, top+v+24])
+                (lx,ly),(rx,ry) = pins
+                dx, dy = (lx+rx)/2-x, (ly+ry)/2-y
+                left_gap = quad[:, 0].min() - (lx+18)
+                right_gap = (rx-18) - quad[:, 0].max()
+                if not 235 <= rx-lx <= 305 or abs(ly-ry) > 40:
+                    raise ValueError(f"Chốt kẹp cách nhau {rx-lx} px, lệch cao {abs(ly-ry)} px.")
+                if abs(dx) > 16 or abs(dy) > 45:
+                    raise ValueError(f"Kẹp lệch tâm hộp {dx:+.1f} px ngang, {dy:+.1f} px dọc (giới hạn 16 và 45 px).")
+                if min(left_gap, right_gap) <= 0:
+                    raise ValueError(f"Hai má kẹp chưa bao trọn hộp. Khe trái {left_gap:.1f} px, phải {right_gap:.1f} px.")
+                return np.asarray(pins)
             return np.array([[x - 100, y], [x + 100, y]], dtype=float)
         cx, cy = belt["center_px"]
         return np.array([[cx - 100, cy], [cx + 100, cy]], dtype=float)

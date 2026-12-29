@@ -168,15 +168,17 @@ def _real_box_line(**kwargs):
     ref = store.reference(BOX_GROUP)
     assert ref is not None
     points = store.mapping(ref["camera"], (640, 480), BOX_GROUP).points
+    # These archived frames were captured with the original calibrated camera alignment.
+    points = [p for p in points if not (p.get("trial") or {}).get("profile")]
     return BoxLine(ref["camera"], ref, points, server.execute_box, **kwargs)
 
 
 def test_lift_qr_and_err_bin_default_to_auto_and_reject_invalid_err_bin(station_web):
     vision = box()
-    assert vision.lift_qr == "fallback"
+    assert vision.lift_qr == "off"
     assert vision.allow_err_bin is True
     assert vision.continuous is True
-    assert VALIDATED_ERR_BIN == [50, 150, 95, 135, 90]
+    assert VALIDATED_ERR_BIN == [80, 150, 86, 124, 90]
     assert vision.err_bin == VALIDATED_ERR_BIN
     assert vision.validated_err_target() == VALIDATED_ERR_BIN
 
@@ -190,7 +192,7 @@ def test_lift_qr_and_err_bin_default_to_auto_and_reject_invalid_err_bin(station_
     client = TestClient(server._station)
     html = client.get("/").text
     assert 'id="boxLiftQr"' in html
-    assert '<option value="fallback" selected="">' in html
+    assert '<option value="off" selected="">' in html
     assert client.post("/api/line/start?mode=pick&lift_qr=verify").status_code == 409
     assert client.post("/api/line/start?mode=box&lift_qr=fallback&allow_err_bin=true&expected_zone=NAM").status_code == 409
 
@@ -622,9 +624,8 @@ def test_sensor_block_updates_sensor_input_and_transient_multiple_retries(monkey
 def test_continuous_auto_routes_unreadable_and_conflicting_qr_to_err_and_keeps_running(monkeypatch):
     zones_delivered = []
     async def fake_execute(ctrl, vision, found, image, plan, zone, *, belt_reading=None):
-        resolved = "ERR" if zone is None else zone
-        zones_delivered.append(resolved)
-        return resolved
+        zones_delivered.append(zone)
+        return zone
 
     vision = box(fake_execute, lift_qr_delay=0.15)
     sent = []
@@ -994,3 +995,164 @@ def test_box_cycle_syncs_one_scan_and_one_attempt(tmp_path, monkeypatch, route):
     pick, = record["picks"]
     assert pick["zone"] == ("ERR" if route == "err" else "NAM")
     assert pick["outcome"] == {"retry": "failed", "stop": "interrupted"}.get(route, "success")
+
+
+def test_usb_reteach_isolates_previous_samples_and_stops_outside_region():
+    from test_server.box_line import DifficultAngleError
+
+    old = _simulated_belt_line().belt_points
+    sample = dict(id="new", camera_uid="usb", pose=[114, 35, 21, 130, 90, 96],
+                  trial=dict(profile="usb_20261229", source="manual_box", coordinate_space="raw_belt",
+                             fx=.55, fy=.446, open_angle=55, lift_observed=True,
+                             lift_pose=[114, 38, 30, 124, 90, 96],
+                             mid_pose=[114, 36, 24, 128, 90, 96],
+                             waypoint_pose=[77, 38, 30, 124, 90, 96]))
+    points = old + [sample]
+    vision = BoxLine("usb", {"camera": "usb"}, points, None, continuous=True)
+    belt = dict(visible=True, edges_px=dict(left=0, top=26, right=640, bottom=326))
+    plan = vision.predict([352, 160], belt=belt)
+    assert plan["samples"] == ["new"]
+    assert plan["pose"] == sample["pose"]
+    with pytest.raises(DifficultAngleError):
+        vision.predict([288, 76], belt=belt)
+    with pytest.raises(ValueError, match="webcam USB"):
+        BoxLine("other", {"camera": "usb"}, points, None)
+
+
+def test_continuous_usb_remeasures_outside_region_then_resumes_ir(monkeypatch):
+    point = dict(id="usb4", camera_uid="usb", pose=[113, 34, 21, 130, 90, 96],
+                 trial=dict(profile="usb_20261229", source="manual_box", coordinate_space="raw_belt",
+                            fx=.5319, fy=.3456, angle_deg=85.7, open_angle=55, lift_observed=True,
+                            lift_pose=[113, 38, 30, 124, 90, 96],
+                            mid_pose=[113, 36, 24, 128, 90, 96],
+                            waypoint_pose=[77, 38, 30, 124, 90, 96]))
+    execute = AsyncMock(return_value="NAM")
+    vision = BoxLine("usb", {"camera": "usb"}, [point], execute, continuous=True)
+    belt = dict(visible=True, edges_px=dict(left=0, top=32, right=640, bottom=318))
+    center = [520, 250]
+    jpeg = cv2.imencode(".jpg", np.zeros((480, 640, 3), np.uint8))[1].tobytes()
+    sent = []
+    ctrl = pc.PickController(lambda cmd: sent.append(cmd) or True, lambda: True,
+                             lambda: "usb", lambda: (jpeg, time.time()))
+    monkeypatch.setattr(vision, "locate", lambda image: dict(
+        status="located", center_px=list(center), aligned=False, belt=belt,
+        confidence=.92, angle_deg=85.7, parcel=[]))
+    monkeypatch.setattr(pc, "read_zone", lambda *args: ("NAM", "260109"))
+
+    async def exercise():
+        ctrl.start(vision, use_ir=True)
+        for line in ["SORT:READY", "SORT:HELD_IR", "LOG:EMERGENCY_STOP"]:
+            ctrl.on_serial(line)
+        for _ in range(60):
+            await asyncio.sleep(.025)
+            if "đo lại" in ctrl.message:
+                break
+        assert "đo lại" in ctrl.message and ctrl.active and ctrl.state == "locating"
+        execute.assert_not_awaited()
+        assert sent.count("STOP") == 1
+        center[:] = [341.5, 133.3]
+        await asyncio.wait_for(ctrl.worker, 2)
+        assert execute.await_args.args[4]["pose"] == point["pose"]
+        assert ctrl.active and ctrl.completed == 1 and ctrl.state == "arming"
+        ctrl.stop()
+        assert not ctrl.active
+
+    asyncio.run(exercise())
+
+
+def test_usb_square_outline_requires_agreement_with_detector():
+    image = np.zeros((480, 640, 3), dtype=np.uint8)
+    image[:] = (55, 155, 45)
+    cv2.rectangle(image, (262, 50), (442, 225), (230, 230, 230), -1)
+    belt = dict(edges_px=dict(left=0, top=32, right=640, bottom=330))
+    corners, angle = BoxLine._usb_outline(image, belt, [356, 136])
+    assert abs(angle) % 90 < 1 and np.ptp(corners[:, 0]) == 180
+    assert BoxLine._usb_outline(image, belt, [295, 150]) is None
+
+
+@pytest.mark.parametrize("mode,zone", [("fallback", "NAM"), ("fallback", "ERR"), ("off", "ERR")])
+def test_usb_qr_routing_lifts_only_once_and_continues(monkeypatch, mode, zone):
+    sample = dict(id="usb4", camera_uid="usb", pose=[113, 34, 21, 130, 90, 96],
+                  trial=dict(profile="usb_20261229", source="manual_box", coordinate_space="raw_belt",
+                             fx=.5319, fy=.3456, angle_deg=85.7, open_angle=55, lift_observed=True,
+                             lift_pose=[113, 38, 30, 124, 90, 96],
+                             mid_pose=[113, 36, 24, 128, 90, 96],
+                             waypoint_pose=[77, 38, 30, 124, 90, 96]))
+    vision = BoxLine("usb", {"camera": "usb"}, [sample], server.execute_box, continuous=True,
+                     lift_qr=mode, lift_qr_delay=.15, lift_qr_settle=.01, lift_qr_timeout=.45)
+    image = np.full((480, 640, 3), (55, 155, 45), dtype=np.uint8)
+    jpeg = cv2.imencode(".jpg", image)[1].tobytes()
+    belt = dict(visible=True, edges_px=dict(left=0, top=32, right=640, bottom=318))
+    sent, reads = [], []
+    monkeypatch.setattr(vision, "locate", lambda image: dict(
+        status="located", center_px=[341, 133], aligned=False, belt=belt, confidence=.84,
+        angle_deg=2.7, parcel=[]))
+    monkeypatch.setattr(pc, "read_zone", lambda *args: None)
+    monkeypatch.setattr(vision, "check_open", lambda *args: np.array([[193, 156], [470, 135]]))
+    monkeypatch.setattr(vision, "locate_qr_pose", lambda *args: dict(
+        status="located", center_px=[340, 134], parcel=[]))
+    monkeypatch.setattr(server.ParcelOBBLocator, "default", lambda: SimpleNamespace(
+        locate=lambda *args, **kwargs: dict(status="empty")))
+    lift = sample["trial"]["lift_pose"]
+
+    def read_again(*args):
+        reads.append(list(sent[-1]))
+        return None if zone == "ERR" else ("NAM", "260109")
+
+    def sensor(*args, **kwargs):
+        uart.sensor_input = dict(active=False, at=time.time())
+
+    uart = SimpleNamespace(arm_stop_id=7, arm_smooth_ready=True, belt_state="STOPPED",
+                           read_pose=AsyncMock(return_value=HOME),
+                           sensor_input=dict(active=True, at=time.time()), send=sensor)
+    monkeypatch.setattr(server, "serial_mgr", uart)
+    monkeypatch.setattr(vision, "read_qr_in_box", read_again)
+
+    async def move(pose, stop_id):
+        sent.append(pose)
+        uart.read_pose.return_value = pose
+
+    monkeypatch.setattr(server, "move_arm_smoothly", move)
+    ctrl = pc.PickController(lambda cmd: True, lambda: True, lambda: "usb", lambda: (jpeg, time.time()))
+
+    async def run():
+        ctrl.start(vision, use_ir=True)
+        for line in ["SORT:READY", "SORT:HELD_IR", "LOG:EMERGENCY_STOP"]:
+            ctrl.on_serial(line)
+        await asyncio.wait_for(ctrl.worker, 6)
+        assert sent.count(lift) == 1
+        if mode == "off":
+            assert not reads
+        else:
+            assert len(reads) >= 2 and all(r == lift for r in reads)
+        target = BINS.get(zone, VALIDATED_ERR_BIN)
+        assert target + [55] in sent and sent[-1] == HOME
+        assert ctrl.active and ctrl.completed == 1 and ctrl.state == "arming"
+        ctrl.stop()
+
+    asyncio.run(run())
+
+
+def test_usb_jaws_check_current_box_edges_and_reject_shift_or_overlap(monkeypatch):
+    vision = box()
+    vision.measured = True
+    image = np.full((480, 640, 3), (55, 155, 45), dtype=np.uint8)
+    for template, (x, y) in zip(vision.pins, [(228, 156), (500, 127)]):
+        h, w = template.shape
+        image[y-24:y-24+h, x-18:x-18+w] = template[:, :, None]
+    # A diagonal detection before approach overestimates the width of this square box.
+    found = dict(aligned=False, center_px=[358, 158],
+                 raw=[[232, 158], [358, 32], [484, 158], [358, 284]])
+    current = dict(status="located", detector="yolo_obb", confidence=.85,
+                   center_px=[359, 148], raw=[[268, 50], [450, 50], [450, 246], [268, 246]])
+    monkeypatch.setattr(vision, "locate", lambda frame: current)
+    assert vision.check_open(image, image, found).tolist() == [[228, 156], [500, 127]]
+    current["center_px"] = [390, 148]
+    with pytest.raises(ValueError, match="Tâm hộp dịch"):
+        vision.check_open(image, image, found)
+    current.update(center_px=[359, 148], raw=found["raw"])
+    with pytest.raises(ValueError, match="Khe trái"):
+        vision.check_open(image, image, found)
+    current["status"] = "multiple"
+    with pytest.raises(ValueError, match="Chưa thấy rõ"):
+        vision.check_open(image, image, found)
