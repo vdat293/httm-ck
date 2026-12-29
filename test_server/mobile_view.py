@@ -41,6 +41,11 @@ def manager_allowed(method, path):
             or bool(re.fullmatch(r"/api/cam/[01]/stream|/api/train-tay/history/auto-[0-9a-f]{32}/(image|alignment)", path)))
 
 
+def viewer_allowed(method, path):
+    # Live picture only. Line status stays restricted because it carries recipient details.
+    return method == "GET" and path in {"/api/line/frame/0", "/api/line/frame/1"}
+
+
 def native_request(connection):
     # Native HTTP never relies on ambient browser cookies.
     return connection.headers.get("x-station") == "app" and "origin" not in connection.headers
@@ -351,7 +356,8 @@ def mobile_app(station, snapshot, port, *, accounts=None, history=None, local_da
                 return await send({"type": "websocket.close", "code": 1008})
         elif scope["scheme"] != "https" or (method not in ("GET", "HEAD") and not (same_origin or native_request(connection))):
             return await JSONResponse({"detail": "Cần HTTPS cùng nguồn."}, 403)(scope, receive, send)
-        elif role != "admin" and not (role == "manager" and manager_allowed(method, path)):
+        elif role != "admin" and not (role == "manager" and manager_allowed(method, path)) \
+                and not (role == "viewer" and viewer_allowed(method, path)):
             if method == "GET" and (path == "/" or (not user and not path.startswith("/api/"))):
                 target = "/account" if user else "/login"
                 if not user and path in web_pages and path != "/":

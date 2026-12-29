@@ -10,6 +10,7 @@ const clock = new Intl.DateTimeFormat("vi-VN", { timeStyle: "medium", timeZone: 
 const stamp = value => new Date(typeof value === "number" ? value * 1000 : value)
   .toLocaleString("vi-VN", { timeZone: "Asia/Ho_Chi_Minh" });
 let user, page = "home", timer, poll, recent = [], filter = "", lastErrors, latestError;
+let watchId = 0, watchTimers = [], watchSlot = 0, watchPicked = false, watchPaused = false, watchUrl;
 let cursor, filters, generation = 0, current, stream, scanned, cameraId = 0;
 
 function write(id, value, style = "") {
@@ -26,7 +27,7 @@ function node(tag, text, style = "") {
 }
 
 async function request(url, options = {}) {
-  if (app) return app.request("/mobile/" + url, options);
+  if (app) return app.request(url.startsWith("/api/") ? url : "/mobile/" + url, options);
   const response = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(10000),
     ...options, headers: { "X-Station": "mobile", ...options.headers } });
   const data = await response.json();
@@ -65,8 +66,123 @@ function clearItem() {
   write("rescanMessage", "");
 }
 
+const canReadLine = () => ["admin", "manager"].includes(user?.role);
+
+function hideFrame(message) {
+  $("watchFrame").hidden = true;
+  $("watchFrame").removeAttribute("src");
+  if (watchUrl) URL.revokeObjectURL(watchUrl);
+  watchUrl = null;
+  $("watchTime").textContent = "";
+  write("watchNote", message);
+}
+
+function watchFull(full) {
+  $("watchStage").classList.toggle("full", full);
+  document.body.classList.toggle("watching", full);
+  $("watchZoom").textContent = full ? "Thu nhỏ" : "Toàn màn hình";
+}
+
+function stopWatch() {
+  watchId++;
+  watchTimers.forEach(clearTimeout);
+  watchTimers = [];
+  watchFull(false);
+  hideFrame("");
+  write("watchFault", "");
+}
+
+function startWatch() {
+  const id = ++watchId;
+  watchTimers.forEach(clearTimeout);
+  $("watchPause").textContent = watchPaused ? "Tiếp tục" : "Tạm dừng";
+  for (const button of document.querySelectorAll("[data-camera]")) {
+    const selected = Number(button.dataset.camera) === watchSlot;
+    button.setAttribute("aria-pressed", String(selected));
+    button.classList.toggle("primary", selected);
+  }
+  hideFrame(watchPaused ? "Đã tạm dừng hình." : "Đang tải hình…");
+  watchTimers = [canReadLine() ? setTimeout(watchStatus, 0, id) : 0, watchPaused ? 0 : setTimeout(watchFrame, 0, id)];
+}
+
+async function watchStatus(id) {
+  try {
+    const data = await request("/api/line/status");
+    if (id !== watchId) return;
+    write("watchMode", { box: "Hộp IR · Tự động", pick: "Gắp tự động" }[data.mode]
+      || (data.observing ? "Đang đọc mã" : "Đang nghỉ"));
+    write("watchFault", data.fault || "", "error");
+    // Start on a working camera, then respect the user's choice.
+    if (!watchPicked && !data.cameras[watchSlot]?.active && data.cameras[1 - watchSlot]?.active) {
+      watchPicked = true;
+      watchSlot = 1 - watchSlot;
+      return startWatch();
+    }
+  } catch (error) {
+    if (id !== watchId) return;
+    if (error.status === 401) return signOut(error.message);
+    write("watchMode", "Chưa rõ");
+    write("watchFault", "");
+  }
+  watchTimers[0] = setTimeout(watchStatus, 1500, id);
+}
+
+async function stationFrame(slot) {
+  const path = "/api/line/frame/" + slot;
+  if (app) return app.image(path);
+  const response = await fetch(path, { cache: "no-store", signal: AbortSignal.timeout(8500),
+    headers: { "X-Station": "mobile" } });
+  if (!response.ok) throw Object.assign(new Error("Không có hình."), { status: response.status });
+  return URL.createObjectURL(await response.blob());
+}
+
+async function watchFrame(id) {
+  let pause = 250;
+  // The app's control panel covers this page and loads its own frames.
+  if (!document.body.classList.contains("operating")) {
+    const expiry = setTimeout(() => { if (id === watchId) hideFrame("Chờ hình mới từ trạm…"); }, 1800);
+    try {
+      const src = await stationFrame(watchSlot);
+      if (id !== watchId) {
+        if (!app) URL.revokeObjectURL(src);
+        return;
+      }
+      $("watchFrame").src = src;
+      $("watchFrame").hidden = false;
+      if (watchUrl) URL.revokeObjectURL(watchUrl);
+      watchUrl = app ? null : src;
+      write("watchNote", "");
+      $("watchTime").textContent = "Camera " + (watchSlot + 1) + " · " + clock.format(new Date());
+    } catch (error) {
+      if (id !== watchId) return;
+      if (error.status === 401) return signOut(error.message);
+      // Viewers cannot read camera states, so try the other camera once.
+      if (error.status === 409 && !watchPicked && !canReadLine()) {
+        watchPicked = true;
+        watchSlot = 1 - watchSlot;
+        return startWatch();
+      }
+      hideFrame(error.status === 403 ? "Trạm chưa cho tài khoản này xem camera." : error.status === 409 ? "Camera " + (watchSlot + 1) + " chưa có hình. Kiểm tra camera tại trạm."
+        : "Gián đoạn hình ảnh. Đang thử lại…");
+      pause = 1000;
+    } finally { clearTimeout(expiry); }
+  }
+  if (id === watchId) watchTimers[1] = setTimeout(watchFrame, pause, id);
+}
+
+for (const button of document.querySelectorAll("[data-camera]")) button.onclick = () => {
+  watchPicked = true;
+  watchSlot = Number(button.dataset.camera);
+  watchPaused = false;
+  startWatch();
+};
+$("watchPause").onclick = () => { watchPaused = !watchPaused; startWatch(); };
+$("watchZoom").onclick = () => watchFull(!$("watchStage").classList.contains("full"));
+document.addEventListener("keydown", event => { if (event.key === "Escape") watchFull(false); });
+
 function suspend() {
   app?.pause();
+  stopWatch();
   clearTimeout(timer);
   poll?.abort();
   poll = null;
@@ -85,6 +201,9 @@ function signOut(reason = "") {
   recent = [];
   filter = "";
   page = "home";
+  watchSlot = 0;
+  watchPicked = watchPaused = false;
+  $("watch").hidden = true;
   clearItem();
   $("history").hidden = $("detail").hidden = true;
   $("filters").reset();
@@ -223,13 +342,16 @@ $("reset").onclick = () => { $("search").value = filter = ""; showList(); };
 function navigate(next, keep = false) {
   generation++;
   clearItem();
+  stopWatch();
   page = next;
   $("live").hidden = page !== "home";
+  $("watch").hidden = page !== "watch";
   $("history").hidden = true;
   $("detail").hidden = true;
-  for (const name of ["home","history","error"]) $(name + "Tab").setAttribute("aria-pressed", String(page === name));
+  for (const name of ["home","watch","history","error"]) $(name + "Tab").setAttribute("aria-pressed", String(page === name));
   $("alert").hidden = page === "error" || !lastErrors;
-  if (page !== "home") {
+  if (page === "watch") startWatch();
+  else if (page !== "home") {
     if (!keep) $("filters").reset();
     $("history").hidden = false;
     $("regionLabel").hidden = page === "error";
@@ -239,7 +361,7 @@ function navigate(next, keep = false) {
   window.scrollTo(0, 0);
 }
 
-for (const name of ["home","history","error"]) $(name + "Tab").onclick = () => navigate(name);
+for (const name of ["home","watch","history","error"]) $(name + "Tab").onclick = () => navigate(name);
 $("alert").onclick = () => navigate("error");
 $("back").onclick = () => navigate(page, true);
 $("filters").onsubmit = event => { event.preventDefault(); loadHistory(); };
@@ -437,6 +559,12 @@ function render(data) {
   write("belt", { RUNNING: "Đang chạy", STOPPED: "Đã dừng" }[data.belt] || "Chưa rõ");
   write("scan", data.observing ? "Đang quét" : "Đang nghỉ");
   $("hint").hidden = data.observing;
+  write("watchEsp", $("esp").textContent, $("esp").className);
+  write("watchBelt", $("belt").textContent);
+  if (!canReadLine()) write("watchMode", $("scan").textContent);
+  const last = data.recent[0];
+  write("watchLatest", last ? (last.code || "Kiện #" + last.number) + " · " + zones[last.zone] : "Chưa có",
+    last?.zone === "ERROR" ? "error" : "");
   $("storage").hidden = !data.storage_error;
   write("period", data.observing ? "Lượt quét phiên này" : "Lượt quét phiên gần nhất");
   $("total").textContent = Object.values(data.counts).reduce((sum, value) => sum + value, 0);
@@ -479,6 +607,7 @@ async function refresh() {
     if (poll !== controller) return;
     if (error.status === 401) return signOut(user ? error.message : "");
     app?.pause();
+    stopWatch();
     $("report").hidden = true;
     stopCamera();
     write("connection", "Mất kết nối với trạm. Đang thử lại…", "error");

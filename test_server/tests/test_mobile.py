@@ -264,11 +264,14 @@ def test_app_login_is_separate_from_browser_and_keeps_roles(monitor, monkeypatch
     assert phone.get("/mobile/me").status_code == 401
     accounts.save("lead", "viewer", "temporary test only")
     phone.headers["Authorization"] = "Bearer " + phone.post("/mobile/login", json=credentials).json()["token"]
-    assert phone.get("/api/line/frame/0").status_code == 403
+    assert phone.get("/api/line/frame/0").content == b"jpeg"
+    for path in ["/api/line/status", "/api/line/readiness", "/api/cam/0/stream", "/api/line/frame/2"]:
+        assert phone.get(path).status_code == 403
     assert phone.post("/api/line/start").status_code == 403
     assert phone.get("/mobile/status").is_success
     accounts.save("lead", "disabled", "")
     assert phone.get("/mobile/status").status_code == 401
+    assert phone.get("/api/line/frame/0").status_code == 401
 
 
 def test_mobile_counts_deduplicates_and_limits_history(monkeypatch, monitor):

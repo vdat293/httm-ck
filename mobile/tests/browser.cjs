@@ -57,6 +57,12 @@ async function check(engine, device, index) {
     assert.equal(await page.textContent("#total"),"12");
     assert.deepEqual(await page.locator(".zones b").allTextContents(),["3","3","4","2"]);
     await checkWidth();
+    await page.click("#watchTab");
+    await page.waitForSelector("#watchFrame");
+    await page.waitForFunction(() => document.getElementById("watchFrame").naturalWidth > 0);
+    assert.match(await page.textContent("#watchLatest"), /^2601/);
+    await checkWidth();
+    await page.click("#homeTab");
     await page.click("[data-zone=ERROR]");
     assert.equal(await page.locator("#recent li").count(),2);
     await context.setOffline(true);

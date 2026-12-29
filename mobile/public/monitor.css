@@ -56,7 +56,7 @@ input[type=date] { min-width: 0; max-width: 100%; padding: 5px; }
 .pair:has(> [hidden]) { grid-template-columns: 1fr; }
 .pair:has(> button), form > button, #more { margin-top: 12px; }
 form > button, #more, .notice { width: 100%; }
-nav { grid-template-columns: repeat(3,minmax(0,1fr)); gap: 4px; position: sticky; top: 0; z-index: 1; background: #f1f4f5; padding: 5px 0; }
+nav { grid-template-columns: repeat(4,minmax(0,1fr)); gap: 4px; position: sticky; top: 0; z-index: 1; background: #f1f4f5; padding: 5px 0; }
 nav button { padding-inline: 1px; }
 #badge { display: inline-block; padding: 0 5px; border-radius: 3px; color: #941924; background: #fde8e7; }
 .notice { color: #941924; background: #fff3f1; border-color: #d8a9a8; margin-top: 6px; text-align: left; }
@@ -66,3 +66,19 @@ nav button { padding-inline: 1px; }
 #detail h2, #audit p, #detailMessage:not(:empty), #rescanMessage:not(:empty), #loginError:not(:empty) { margin-top: 12px; }
 #resolution { border-top: 1px solid #d3dde1; margin-top: 16px; }
 @media(max-width: 390px) { .pair:has(input[type=date]) { grid-template-columns: 1fr; } }
+#watchCameras { margin-top: 12px; }
+#watchStage { position: relative; margin-top: 12px; background: #0d1920; color: #e2edf2; border-radius: 12px; overflow: hidden; }
+#watchFrame { width: 100%; aspect-ratio: 4/3; max-height: 65vh; margin: 0; background: none; }
+#watchNote:not(:empty) { display: grid; place-items: center; aspect-ratio: 4/3; max-height: 65vh; width: 100%; padding: 20px; text-align: center; }
+#watchStage .row { padding: 6px 8px 6px 12px; font-size: 14px; }
+#watchStage .row:has(> [hidden]) { display: none; }
+#watchStage button { background: transparent; border-color: #89a3b1; color: white; }
+#watchFault:not(:empty) { margin-top: 12px; }
+body.watching { overflow: hidden; }
+#watchStage.full {
+  position: fixed; inset: 0; z-index: 10; margin: 0; border-radius: 0; display: flex; flex-direction: column;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+#watchStage.full :is(#watchFrame, #watchNote:not(:empty)) { flex: 1; min-height: 0; max-height: none; aspect-ratio: auto; }
+/* Keep the picture on the first screen; the error count stays on its tab. */
+#report:has(> #watch:not([hidden])) > :is(.profile, #accountPanel, #operate, [aria-live]) { display: none; }

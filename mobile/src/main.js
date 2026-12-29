@@ -152,6 +152,7 @@ App.addListener("appStateChange", ({ isActive }) => {
 App.addListener("backButton", () => {
   if (!$("scanner").hidden) stopScan();
   else if (!$("operations").hidden) closeControl();
+  else if ($("watchStage").classList.contains("full")) $("watchZoom").click();
   else if (!$("accountPanel").hidden) $("accountToggle").click();
   else if (authorized && !$("detail").hidden) $("back").click();
   else if (authorized && $("live").hidden) monitor.navigate("home");

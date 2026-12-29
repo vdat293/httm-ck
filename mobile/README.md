@@ -152,7 +152,8 @@ Mở `backend/storage/mobile-private/ban-giao.txt` bằng tài khoản Windows �
 | --- | --- | --- | --- |
 | Xem trạng thái, sản lượng, cảnh báo và lịch sử | Có | Có | Có |
 | Xem ảnh tem, đọc lại mã, sửa miền và xác nhận hàng lỗi | Có | Có | Không |
-| Xem camera, chạy và dừng tự động, đánh giá lần gắp, dừng khẩn cấp | Có | Có | Không |
+| Xem camera trong tab Quan sát | Có | Có | Có |
+| Chạy và dừng tự động, đánh giá lần gắp, dừng khẩn cấp | Có | Có | Không |
 | Dừng băng, về HOME, mở và đóng kẹp theo góc đã lưu | Có | Có | Không |
 | Thiết lập camera và UART, dạy điểm, chỉnh servo, xuất báo cáo, quản lý dữ liệu huấn luyện | Có | Không | Không |
 | Tạo, đặt lại mật khẩu, đổi vai trò và khóa tài khoản khác | Có | Không | Không |
@@ -166,6 +167,7 @@ Máy chủ kiểm tra [quyền trên từng yêu cầu](https://cheatsheetseries
 ## Dùng trong ca làm việc
 
 - **Tổng quan** cập nhật mỗi hai giây khi mở trang, hiển thị ESP32, băng chuyền, trạng thái quét và số lượt theo bốn miền phân loại. Chạm một miền để lọc 50 lượt gần nhất. Lượt quét là số liệu phiên hiện tại hoặc phiên gần nhất. Mở phiên mới sẽ đặt lại bộ đếm trực tiếp.
+- **Quan sát** hiển thị hình trực tiếp từ camera trạm cùng trạng thái ESP32, băng chuyền, chế độ chạy và kiện gần nhất. Có thể đổi camera, tạm dừng hình hoặc xem toàn màn hình. Màn hình này không gửi lệnh điều khiển. Mọi vai trò đều xem được hình. Hình có thể lộ thông tin trên tem.
 - **Đối chiếu gắp thả** lấy dữ liệu lâu dài từ các chu trình tự động. Chu trình có `SORT:DONE` và vượt qua bước xác minh khi chế độ đó yêu cầu mới được tính thành công. Mỗi lần thực hiện có mã riêng. Số lần thành công chưa gắn được với một tem được hiển thị riêng trong tổng. Đối chiếu với kiện trong khay khi nghiệm thu. Xác nhận thủ công trên điện thoại không tăng số lần thả.
 - **Lịch sử** tìm theo một phần mã, ngày quét theo giờ Việt Nam và miền. Dùng Xem thêm để xem các trang cũ. Mở từng dòng để xem kết quả gắp, ảnh nếu có và các lần chỉnh sửa.
 - **Hàng lỗi** tập hợp kiện hỏng, không đọc được mã hoặc chưa xác định miền. Cảnh báo hiển thị trong ứng dụng khi đang kết nối. Mở một kiện, chọn Quét bằng camera → Đọc mã, chọn ảnh tem, hoặc nhập thủ công. Kiểm tra mã và miền, thêm ghi chú rồi xác nhận. Ảnh gửi từ điện thoại chỉ dùng để giải mã. Ảnh minh chứng được lấy từ camera trạm.

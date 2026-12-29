@@ -61,6 +61,7 @@
       <p class="error" id="storage" role="alert" hidden>Ghi lịch sử bị lỗi. Kiểm tra cơ sở dữ liệu tại trạm.</p>
       <nav aria-label="Trang giám sát">
         <button id="homeTab" aria-pressed="true">Tổng quan</button>
+        <button id="watchTab" aria-pressed="false">Quan sát</button>
         <button id="historyTab" aria-pressed="false">Lịch sử</button>
         <button id="errorTab" aria-pressed="false">Hàng lỗi <span id="badge">0</span></button>
       </nav>
@@ -100,6 +101,26 @@
           <ol id="recent"></ol><p class="muted" id="empty"></p>
         </section>
       </div>
+      <section id="watch" hidden>
+        <div class="row"><h2>Quan sát trạm</h2><button id="watchPause">Tạm dừng</button></div>
+        <div class="pair" id="watchCameras" role="group" aria-label="Chọn camera">
+          <button data-camera="0" aria-pressed="true">Camera 1</button>
+          <button data-camera="1" aria-pressed="false">Camera 2</button>
+        </div>
+        <div id="watchStage">
+          <img id="watchFrame" alt="Hình trực tiếp từ camera trạm" hidden>
+          <p id="watchNote" role="status"></p>
+          <div class="row"><span id="watchTime"></span><button id="watchZoom">Toàn màn hình</button></div>
+        </div>
+        <p id="watchFault" class="error" role="alert"></p>
+        <dl>
+          <div><dt>ESP32</dt><dd id="watchEsp"></dd></div>
+          <div><dt>Băng chuyền</dt><dd id="watchBelt"></dd></div>
+          <div><dt>Chế độ</dt><dd id="watchMode"></dd></div>
+          <div><dt>Kiện gần nhất</dt><dd id="watchLatest"></dd></div>
+        </dl>
+        <p class="muted">Màn hình này chỉ để xem. Hình có thể trễ theo mạng.</p>
+      </section>
       <div id="history" hidden>
         <section>
           <h2 id="historyTitle">Lịch sử bưu kiện</h2>
